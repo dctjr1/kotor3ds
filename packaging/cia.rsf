@@ -25,10 +25,10 @@ AccessControlInfo:
   # ExHeader Format Version
   DescVersion             : 2
 
-  # Original 3DS fallback mode (64MB) + New 3DS Extended Mode (178MB FCRAM + 804MHz + L2 Cache!)
+  # Original 3DS fallback mode (64MB) + New 3DS Extended Mode (124MB FCRAM: 92MB heap + 32MB linear DMA, fits 0x08000000..0x10000000 VA window & instant HOME Menu suspend!)
   MemoryType              : Application
   SystemMode              : 64MB
-  SystemModeExt           : 178MB
+  SystemModeExt           : 124MB
   CpuSpeed                : 804MHz
   EnableL2Cache           : true
   CanAccessCore2          : true

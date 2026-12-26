@@ -1,8 +1,10 @@
 #include "odyssey/archive.h"
 #include "odyssey/binary_reader.h"
 #include "odyssey/cooked.h"
+#include "odyssey/gff.h"
 #include "odyssey/mdl.h"
 #include "odyssey/tpc.h"
+#include "odyssey/walkmesh.h"
 
 #include <cassert>
 #include <cmath>
@@ -379,6 +381,45 @@ void testBinaryKotORMdlMdxParser() {
     std::printf("[PASS] Binary KotOR 1 MDL+MDX hierarchy parser & K3DM round-trip\n");
 }
 
+void testWalkmeshAndVisCulling() {
+    // Build synthetic BWM V1.0 (.wok) with 1 walkable Metal (mat=10) floor triangle
+    std::vector<uint8_t> wok;
+    pushStr(wok, "BWM V1.0", 8);
+    pushU32(wok, 1); // world WOK
+    for (int i = 0; i < 15; ++i) pushFloat(wok, 0.0f); // 48B hooks + 12B pos
+    pushU32(wok, 3);   // numVerts = 3
+    pushU32(wok, 136); // offVerts = 136
+    pushU32(wok, 1);   // numFaces = 1
+    pushU32(wok, 172); // offIdx = 136 + 36
+    pushU32(wok, 184); // offMats = 172 + 12
+    wok.resize(136, 0);
+
+    // 3 vertices at Z = -1.275
+    pushFloat(wok, 10.0f); pushFloat(wok, 20.0f); pushFloat(wok, -1.275f);
+    pushFloat(wok, 20.0f); pushFloat(wok, 20.0f); pushFloat(wok, -1.275f);
+    pushFloat(wok, 10.0f); pushFloat(wok, 30.0f); pushFloat(wok, -1.275f);
+    pushU32(wok, 0); pushU32(wok, 1); pushU32(wok, 2);
+    pushU32(wok, 10); // Metal (walkable)
+
+    CookedWalkmesh wm;
+    std::string err;
+    TEST_REQUIRE(WalkmeshIO::appendBwmWok(wok, 2, wm, &err));
+    TEST_REQUIRE(wm.walkableTris.size() == 1);
+
+    float fz = 0.0f;
+    uint16_t rIdx = 99;
+    TEST_REQUIRE(wm.sampleFloor(12.0f, 22.0f, -1.2f, fz, rIdx));
+    TEST_REQUIRE(std::fabs(fz - (-1.275f)) < 1e-4f);
+    TEST_REQUIRE(rIdx == 2);
+    TEST_REQUIRE(!wm.sampleFloor(50.0f, 50.0f, -1.2f, fz, rIdx));
+
+    VisibilityGraph vis;
+    TEST_REQUIRE(WalkmeshIO::parseVisText("m01aa_01a 2\n  m01aa_02a\n  m01aa_03a\n", vis));
+    TEST_REQUIRE(vis["m01aa_01a"].count("m01aa_01a") == 1);
+    TEST_REQUIRE(vis["m01aa_01a"].count("m01aa_02a") == 1);
+    std::printf("[PASS] BWM V1.0 (.wok) walkmesh collision & .vis portal visibility graph\n");
+}
+
 } // namespace
 
 int main() {
@@ -386,6 +427,7 @@ int main() {
     testKeyBifRoundTrip();
     testTpcDxtAndPicaSwizzle();
     testBinaryKotORMdlMdxParser();
+    testWalkmeshAndVisCulling();
     std::printf("All Odyssey -> New 3DS asset pipeline unit tests passed!\n");
     return 0;
 }

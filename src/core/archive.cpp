@@ -471,13 +471,14 @@ bool ResourceManager::initGameDirectory(const std::string& gameRootDir, std::str
         return false;
     }
 
-    const char* kTexPackCandidates[4] = {
+    const char* kErfCandidates[5] = {
+        "patch.erf",
         "texturepacks/swpc_tex_tpa.erf",
         "texturepacks/swpc_tex_tpb.erf",
         "texturepacks/swpc_tex_tpc.erf",
         "texturepacks/swpc_tex_gui.erf"
     };
-    for (const char* rel : kTexPackCandidates) {
+    for (const char* rel : kErfCandidates) {
         std::string tpPath = resolveCaseInsensitivePath(_gameRoot, rel);
         if (fileExists(tpPath)) {
             ErfArchive erf;

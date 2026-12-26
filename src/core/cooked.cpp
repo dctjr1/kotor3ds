@@ -1,5 +1,6 @@
 #include "odyssey/cooked.h"
 #include "odyssey/binary_reader.h"
+#include "odyssey/walkmesh.h"
 
 #include <algorithm>
 #include <cmath>
@@ -551,12 +552,23 @@ bool CookedIO::generateCleanRoomDemo(const std::string& outDir, std::string* err
     droid.submeshes.push_back(dsub);
     if (!saveK3DM(outDir + "/astro_droid.k3dm", droid, err)) return false;
 
-    // 7. Save module room layout manifest.lyt placing both corridor bays & the droid
+    // 7. Save module room layout manifest.lyt + walkable deck K3DW
     RoomLayout lyt;
     lyt.rooms.push_back({"cruiser_rm01", {0.0f,  0.0f, 0.0f}});
     lyt.rooms.push_back({"cruiser_rm02", {0.0f, 10.0f, 0.0f}});
     lyt.rooms.push_back({"astro_droid",  {0.6f,  8.5f, 0.0f}});
-    return saveManifestLyt(outDir + "/manifest.lyt", lyt, err);
+    if (!saveManifestLyt(outDir + "/manifest.lyt", lyt, err)) return false;
+
+    CookedWalkmesh demoWm;
+    demoWm.spawnPos = {0.0f, 1.5f, 0.0f};
+    demoWm.spawnYawRad = 1.5707963f;
+    // Room 0 floor: X in [-2.2, 2.2], Y in [0.3, 10.0]
+    demoWm.walkableTris.push_back({{-2.2f, 0.3f, 0.0f}, {2.2f, 0.3f, 0.0f}, {2.2f, 10.0f, 0.0f}, 0, 10});
+    demoWm.walkableTris.push_back({{-2.2f, 0.3f, 0.0f}, {2.2f, 10.0f, 0.0f}, {-2.2f, 10.0f, 0.0f}, 0, 10});
+    // Room 1 floor: X in [-2.2, 2.2], Y in [10.0, 19.7]
+    demoWm.walkableTris.push_back({{-2.2f, 10.0f, 0.0f}, {2.2f, 10.0f, 0.0f}, {2.2f, 19.7f, 0.0f}, 1, 10});
+    demoWm.walkableTris.push_back({{-2.2f, 10.0f, 0.0f}, {2.2f, 19.7f, 0.0f}, {-2.2f, 19.7f, 0.0f}, 1, 10});
+    return WalkmeshIO::saveK3DW(outDir + "/module.k3dw", demoWm, err);
 }
 
 } // namespace odyssey

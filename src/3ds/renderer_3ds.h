@@ -3,6 +3,7 @@
 #include "odyssey/cooked.h"
 #include "odyssey/mdl.h"
 #include "odyssey/types.h"
+#include "odyssey/walkmesh.h"
 
 #include <3ds.h>
 #include <citro3d.h>
@@ -13,16 +14,20 @@
 
 namespace odyssey::n3ds {
 
+constexpr float kPlayerEyeHeight = 1.65f;
+
 struct CameraState {
-    Vec3 position {0.0f, -3.5f, 1.65f}; // KotOR Z-up eye height (~1.65m)
-    float yawRad {1.5707963f};          // Facing +Y down corridor
-    float pitchRad {-0.05f};
+    Vec3 position {0.0f, -3.5f, kPlayerEyeHeight};
+    float yawRad {1.5707963f};
+    float pitchRad {-0.04f};
     float fovDeg {65.0f};
 };
 
 struct RenderStats {
     size_t loadedRooms {0};
+    size_t visibleRooms {0};
     size_t loadedTextures {0};
+    size_t walkmeshTris {0};
     size_t vramBytesUsed {0};
     size_t fcramTexBytesUsed {0};
     size_t drawCalls {0};
@@ -45,8 +50,19 @@ public:
     bool backfaceCullEnabled() const { return _backfaceCull; }
     void setBackfaceCullEnabled(bool en) { _backfaceCull = en; }
 
+    bool visCullingEnabled() const { return _useVisCulling; }
+    void setVisCullingEnabled(bool en) { _useVisCulling = en; }
+
+    bool hasWalkmesh() const { return !_walkmesh.walkableTris.empty(); }
+    const CookedWalkmesh& walkmesh() const { return _walkmesh; }
+
+    void setActiveRoomIndex(int idx) { _activeRoomIdx = idx; }
+    int activeRoomIndex() const { return _activeRoomIdx; }
+    std::string activeRoomName() const;
+
     const RenderStats& stats() const { return _stats; }
-    Vec3 suggestedSpawnPosition() const { return _spawnPos; }
+    Vec3 suggestedSpawnEyePosition() const { return _spawnEyePos; }
+    float suggestedSpawnYawRad() const { return _spawnYawRad; }
 
 private:
     struct GpuTexture {
@@ -80,6 +96,7 @@ private:
     bool uploadCookedTexture(const std::string& key, const CookedTexture& cooked);
     bool loadTextureIfMissing(const std::string& dirPath, const std::string& key);
     void createFallbackWhiteTexture();
+    bool isRoomVisible(size_t instIdx) const;
     void renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod);
 
     C3D_RenderTarget* _targetLeft {nullptr};
@@ -97,10 +114,15 @@ private:
     GpuTexture _whiteTex {};
     std::unordered_map<std::string, GpuTexture> _textures;
     std::vector<GpuModelInstance> _instances;
+    CookedWalkmesh _walkmesh {};
+    VisibilityGraph _visGraph {};
+    int _activeRoomIdx {-1};
 
     bool _useLightmaps {true};
     bool _backfaceCull {false};
-    Vec3 _spawnPos {0.0f, 1.2f, 1.65f};
+    bool _useVisCulling {true};
+    Vec3 _spawnEyePos {0.0f, 1.2f, kPlayerEyeHeight};
+    float _spawnYawRad {1.5707963f};
     RenderStats _stats {};
 };
 

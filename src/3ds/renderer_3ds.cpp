@@ -11,7 +11,7 @@ namespace odyssey::n3ds {
 
 namespace {
 
-constexpr uint32_t kClearColor = 0x0B0E18FFu; // Deep space navy clear color
+constexpr uint32_t kClearColor = 0x0B0E18FFu;
 
 constexpr uint32_t kDisplayTransferFlags =
     GX_TRANSFER_FLIP_VERT(0) |
@@ -24,7 +24,7 @@ constexpr uint32_t kDisplayTransferFlags =
 } // namespace
 
 bool OdysseyRenderer3DS::init() {
-    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2)) {
+    if (!C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 4)) {
         return false;
     }
 
@@ -53,10 +53,10 @@ bool OdysseyRenderer3DS::init() {
 
     C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
     AttrInfo_Init(attrInfo);
-    AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3); // v0 = position
-    AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 3); // v1 = normal
-    AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2); // v2 = diffuse UV
-    AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2); // v3 = lightmap UV
+    AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2);
 
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
     createFallbackWhiteTexture();
@@ -86,7 +86,7 @@ void OdysseyRenderer3DS::shutdown() {
 }
 
 void OdysseyRenderer3DS::createFallbackWhiteTexture() {
-    constexpr size_t kBytes = 8 * 8 * 2; // 8x8 RGB565 white
+    constexpr size_t kBytes = 8 * 8 * 2;
     void* staging = linearAlloc(kBytes);
     if (!staging) return;
     std::memset(staging, 0xFF, kBytes);
@@ -120,7 +120,38 @@ void OdysseyRenderer3DS::unloadScene() {
         }
     }
     _textures.clear();
+    _walkmesh = CookedWalkmesh{};
+    _visGraph.clear();
+    _activeRoomIdx = -1;
     _stats = RenderStats{};
+}
+
+std::string OdysseyRenderer3DS::activeRoomName() const {
+    if (_activeRoomIdx >= 0 && static_cast<size_t>(_activeRoomIdx) < _instances.size()) {
+        return _instances[static_cast<size_t>(_activeRoomIdx)].name;
+    }
+    return "all";
+}
+
+bool OdysseyRenderer3DS::isRoomVisible(size_t instIdx) const {
+    if (!_useVisCulling || _visGraph.empty() || _activeRoomIdx < 0 ||
+        static_cast<size_t>(_activeRoomIdx) >= _instances.size()) {
+        return true;
+    }
+    if (static_cast<int>(instIdx) == _activeRoomIdx) {
+        return true;
+    }
+    const std::string& curName = _instances[static_cast<size_t>(_activeRoomIdx)].name;
+    const std::string& candName = _instances[instIdx].name;
+    // Always draw skyboxes (e.g. m02aa_sky)
+    if (candName.find("sky") != std::string::npos) {
+        return true;
+    }
+    auto it = _visGraph.find(curName);
+    if (it == _visGraph.end()) {
+        return true;
+    }
+    return it->second.find(candName) != it->second.end();
 }
 
 bool OdysseyRenderer3DS::uploadCookedTexture(const std::string& key, const CookedTexture& cooked) {
@@ -133,7 +164,6 @@ bool OdysseyRenderer3DS::uploadCookedTexture(const std::string& key, const Cooke
 
     GPU_TEXCOLOR gpuFmt = static_cast<GPU_TEXCOLOR>(cooked.format);
     GpuTexture gtex{};
-    // Prefer dedicated 6 MB VRAM for fast PICA200 texture cache; fall back to FCRAM if full
     if (C3D_TexInitVRAM(&gtex.tex, cooked.width, cooked.height, gpuFmt)) {
         gtex.inVram = true;
         _stats.vramBytesUsed += cooked.swizzledData.size();
@@ -180,7 +210,6 @@ bool OdysseyRenderer3DS::loadCookedModuleDir(const std::string& dirPath, std::st
         LytReader::loadBytes(lytBytes, layout, nullptr);
     }
 
-    // Fallback: if no manifest.lyt exists, scan directory for all *.k3dm files
     if (layout.rooms.empty()) {
         DIR* d = opendir(dirPath.c_str());
         if (d) {
@@ -199,8 +228,22 @@ bool OdysseyRenderer3DS::loadCookedModuleDir(const std::string& dirPath, std::st
         return false;
     }
 
+    // Load optional module.k3dw (walkmesh + IFO spawn) and module.vis (room portal graph)
+    bool hasK3dw = WalkmeshIO::loadK3DW(dirPath + "/module.k3dw", _walkmesh, nullptr);
+    _stats.walkmeshTris = _walkmesh.walkableTris.size();
+
+    std::vector<uint8_t> visBytes;
+    if (BinaryReader::readFileBytes(dirPath + "/module.vis", visBytes)) {
+        WalkmeshIO::parseVisBytes(visBytes, _visGraph);
+    }
+
+    // Note: empty rooms like m01aa_08d have 0 vertices; preserve room index alignment with walkmesh!
+    // We remap walkmesh roomIndex -> _instances index cleanly
+    std::vector<int> roomIdxMap(layout.rooms.size(), -1);
+
     bool firstRoom = true;
-    for (const auto& rm : layout.rooms) {
+    for (size_t rIdx = 0; rIdx < layout.rooms.size(); ++rIdx) {
+        const auto& rm = layout.rooms[rIdx];
         CookedModel mdl;
         std::string mdlPath = dirPath + "/" + rm.modelName + ".k3dm";
         if (!CookedIO::loadK3DM(mdlPath, mdl, err)) {
@@ -257,19 +300,35 @@ bool OdysseyRenderer3DS::loadCookedModuleDir(const std::string& dirPath, std::st
             inst.submeshes.push_back(std::move(gsub));
         }
 
-        if (firstRoom) {
+        if (firstRoom && !hasK3dw) {
             Vec3 center = (mdl.bbMin + mdl.bbMax) * 0.5f + rm.position;
             if (mdl.classification == 4 || mdl.radius < 2.5f) {
-                // Character/prop view: step back along -Y looking at center
-                _spawnPos = {center.x, center.y - (mdl.radius * 2.4f + 1.0f), center.z + 0.15f};
+                _spawnEyePos = {center.x, center.y - (mdl.radius * 2.4f + 1.0f), center.z + 0.15f};
+                _spawnYawRad = 1.5707963f;
             } else {
-                // Room interior view: eye height 1.65m near room entrance
-                _spawnPos = {center.x, rm.position.y + 1.5f, rm.position.z + 1.65f};
+                _spawnEyePos = {center.x, rm.position.y + 1.5f, rm.position.z + kPlayerEyeHeight};
+                _spawnYawRad = 1.5707963f;
             }
             firstRoom = false;
         }
 
+        roomIdxMap[rIdx] = static_cast<int>(_instances.size());
         _instances.push_back(std::move(inst));
+    }
+
+    if (hasK3dw) {
+        for (auto& tri : _walkmesh.walkableTris) {
+            if (tri.roomIndex < roomIdxMap.size() && roomIdxMap[tri.roomIndex] >= 0) {
+                tri.roomIndex = static_cast<uint16_t>(roomIdxMap[tri.roomIndex]);
+            }
+        }
+        float floorZ = _walkmesh.spawnPos.z;
+        uint16_t rmIdx = 0;
+        if (_walkmesh.sampleFloor(_walkmesh.spawnPos.x, _walkmesh.spawnPos.y, _walkmesh.spawnPos.z, floorZ, rmIdx)) {
+            _activeRoomIdx = static_cast<int>(rmIdx);
+        }
+        _spawnEyePos = {_walkmesh.spawnPos.x, _walkmesh.spawnPos.y, floorZ + kPlayerEyeHeight};
+        _spawnYawRad = _walkmesh.spawnYawRad;
     }
 
     _stats.loadedRooms = _instances.size();
@@ -293,7 +352,6 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
                       0.12f, 450.0f, false);
     }
 
-    // KotOR Z-up camera forward vector
     float cosP = std::cos(cam.pitchRad);
     Vec3 fwd {
         std::cos(cam.yawRad) * cosP,
@@ -311,16 +369,21 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
 
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocProj, &proj);
     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocView, &view);
-    // Warm overhead Star Wars corridor key light direction (normalized)
     C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocLightDir, 0.32f, -0.45f, 0.83f, 0.0f);
 
-    // Stage 0 always modulates Texture0 (Diffuse) * Vertex Lighting
     C3D_TexEnv* env0 = C3D_GetTexEnv(0);
     C3D_TexEnvInit(env0);
     C3D_TexEnvSrc(env0, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
     C3D_TexEnvFunc(env0, C3D_Both, GPU_MODULATE);
 
-    for (const auto& inst : _instances) {
+    size_t visCount = 0;
+    for (size_t idx = 0; idx < _instances.size(); ++idx) {
+        if (!isRoomVisible(idx)) {
+            continue;
+        }
+        ++visCount;
+        const auto& inst = _instances[idx];
+
         C3D_Mtx modelMtx;
         Mtx_Identity(&modelMtx);
         Mtx_Translate(&modelMtx, inst.worldOffset.x, inst.worldOffset.y, inst.worldOffset.z, true);
@@ -331,7 +394,6 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
         BufInfo_Add(bufInfo, inst.vboLinear, sizeof(OdysseyVertex), 4, 0x3210);
 
         for (const auto& sub : inst.submeshes) {
-            // Bind diffuse texture (Unit 0)
             C3D_Tex* diffTex = &_whiteTex.tex;
             auto dit = _textures.find(sub.diffuseKey);
             if (dit != _textures.end() && dit->second.initialized) {
@@ -339,7 +401,6 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             }
             C3D_TexBind(0, diffTex);
 
-            // Bind optional lightmap texture (Unit 1)
             bool hasLm = false;
             if (_useLightmaps && sub.lightmapped && !sub.lightmapKey.empty()) {
                 auto lmit = _textures.find(sub.lightmapKey);
@@ -354,9 +415,8 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             if (hasLm) {
                 C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
                 C3D_TexEnvFunc(env1, C3D_Both, GPU_MODULATE);
-                // When lightmapped, keep vertex lighting high/neutral so baked lightmaps drive shading
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.85f, 0.85f, 0.85f, 1.0f);
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.25f, 0.25f, 0.25f, 0.0f);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.88f, 0.88f, 0.88f, 1.0f);
+                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.22f, 0.22f, 0.22f, 0.0f);
             } else {
                 C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb,
                               0.38f + 0.25f * sub.ambientColor.x,
@@ -379,6 +439,7 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             _stats.trianglesDrawn += sub.indexCount / 3;
         }
     }
+    _stats.visibleRooms = visCount;
 }
 
 void OdysseyRenderer3DS::renderFrame(const CameraState& cam, float stereoSlider) {

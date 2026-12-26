@@ -17,6 +17,8 @@ add_library(odyssey_core STATIC
     src/core/tpc.cpp
     src/core/mdl.cpp
     src/core/cooked.cpp
+    src/core/gff.cpp
+    src/core/walkmesh.cpp
 )
 
 target_include_directories(odyssey_core PUBLIC

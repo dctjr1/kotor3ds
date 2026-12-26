@@ -64,15 +64,9 @@ jobs:
       - name: Generate FBI Install QR Code PNG
         if: steps.tag.outputs.tag_name != ''
         run: |
-          python3 -m pip install --quiet "qrcode[pil]"
+          python3 -m pip install --quiet "qrcode[pil]" pillow
           DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.tag.outputs.tag_name }}/kotor3ds.3dsx"
-          python3 -c "
-          import qrcode
-          url = '${DOWNLOAD_URL}'
-          img = qrcode.make(url, box_size=10, border=4)
-          img.save('build-3ds/kotor3ds_fbi_qr.png')
-          print('Generated FBI QR code for:', url)
-          "
+          python3 -c "import qrcode; qr = qrcode.QRCode(box_size=10, border=4); qr.add_data('${DOWNLOAD_URL}'); qr.make(fit=True); qr.make_image(fill_color='black', back_color='white').save('build-3ds/kotor3ds_fbi_qr.png')"
 
       - name: Publish GitHub Release with FBI QR Code
         if: steps.tag.outputs.tag_name != ''

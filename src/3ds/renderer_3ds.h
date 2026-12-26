@@ -1,6 +1,7 @@
 #pragma once
 
 #include "odyssey/cooked.h"
+#include "odyssey/entities.h"
 #include "odyssey/mdl.h"
 #include "odyssey/types.h"
 #include "odyssey/walkmesh.h"
@@ -26,12 +27,23 @@ struct CameraState {
 struct RenderStats {
     size_t loadedRooms {0};
     size_t visibleRooms {0};
+    size_t loadedEntities {0};
+    size_t visibleEntities {0};
     size_t loadedTextures {0};
     size_t walkmeshTris {0};
     size_t vramBytesUsed {0};
     size_t fcramTexBytesUsed {0};
     size_t drawCalls {0};
     size_t trianglesDrawn {0};
+};
+
+struct RuntimeEntity {
+    CookedEntity info;
+    int roomIndex {-1};
+    bool isOpen {false};     // doors / looted containers
+    float openAnim {0.0f};   // 0.0 = closed, 1.0 = fully retracted open
+    float currentYaw {0.0f}; // allows NPCs to turn smoothly toward player during conversation
+    float targetYaw {0.0f};
 };
 
 class OdysseyRenderer3DS {
@@ -42,6 +54,7 @@ public:
     void unloadScene();
     bool loadCookedModuleDir(const std::string& dirPath, std::string* err = nullptr);
 
+    void update(float dt);
     void renderFrame(const CameraState& cam, float stereoSlider);
 
     bool lightmapsEnabled() const { return _useLightmaps; }
@@ -55,6 +68,19 @@ public:
 
     bool hasWalkmesh() const { return !_walkmesh.walkableTris.empty(); }
     const CookedWalkmesh& walkmesh() const { return _walkmesh; }
+
+    // Checks whether (x, y, footZ) intersects a currently closed blast door
+    bool isBlockedByClosedDoor(float x, float y, float footZ) const;
+
+    // Finds best nearby interactive entity (Creature, Door, Placeable) within maxDist meters
+    int findNearestInteractiveEntity(const CameraState& cam, float maxDist = 3.8f) const;
+
+    std::vector<RuntimeEntity>& entities() { return _entities; }
+    const std::vector<RuntimeEntity>& entities() const { return _entities; }
+    const CookedDialogue* findDialogue(const std::string& dlgResRef) const { return _entityPack.findDialogue(dlgResRef); }
+
+    // Finds spawn position/yaw for a waypoint or door tag (used when transitioning modules)
+    bool findSpawnForTag(const std::string& tag, Vec3& outEyePos, float& outYawRad, int& outRoomIdx) const;
 
     void setActiveRoomIndex(int idx) { _activeRoomIdx = idx; }
     int activeRoomIndex() const { return _activeRoomIdx; }
@@ -98,8 +124,10 @@ private:
 
     bool uploadCookedTexture(const std::string& key, const CookedTexture& cooked);
     bool loadTextureIfMissing(const std::string& dirPath, const std::string& key);
+    bool loadSharedEntityMeshIfMissing(const std::string& dirPath, const std::string& modelName);
     void createFallbackWhiteTexture();
     bool isRoomVisible(size_t instIdx) const;
+    bool isEntityVisible(const RuntimeEntity& ent, const Vec3& camPos) const;
     void renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod);
 
     C3D_RenderTarget* _targetLeft {nullptr};
@@ -117,9 +145,13 @@ private:
     GpuTexture _whiteTex {};
     std::unordered_map<std::string, GpuTexture> _textures;
     std::vector<GpuModelInstance> _instances;
+    std::unordered_map<std::string, GpuModelInstance> _entityMeshes;
+    CookedModuleEntities _entityPack {};
+    std::vector<RuntimeEntity> _entities;
     CookedWalkmesh _walkmesh {};
     VisibilityGraph _visGraph {};
     int _activeRoomIdx {-1};
+    float _animTime {0.0f};
 
     bool _useLightmaps {true};
     bool _backfaceCull {false};

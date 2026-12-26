@@ -1,9 +1,12 @@
 #include "odyssey/archive.h"
 #include "odyssey/binary_reader.h"
 #include "odyssey/cooked.h"
+#include "odyssey/entities.h"
 #include "odyssey/gff.h"
 #include "odyssey/mdl.h"
+#include "odyssey/tlk.h"
 #include "odyssey/tpc.h"
+#include "odyssey/twoda.h"
 #include "odyssey/walkmesh.h"
 
 #include <cassert>
@@ -469,6 +472,125 @@ void testWalkmeshAndVisCulling() {
     std::printf("[PASS] BWM V1.0 (.wok) walkmesh collision & .vis portal visibility graph\n");
 }
 
+void testTwoDaTlkAndEntities() {
+    // 1. Synthetic 2DA V2.b table (2 rows, 3 cols: label, modeltype, modela)
+    std::vector<uint8_t> tda;
+    const std::string hdrCols = "2DA V2.b\nlabel\tmodeltype\tmodela\t";
+    tda.insert(tda.end(), hdrCols.begin(), hdrCols.end());
+    tda.push_back(0); // null terminator after columns
+    pushU32(tda, 2);  // 2 rows
+    const std::string rowLbls = "0\t1\t";
+    tda.insert(tda.end(), rowLbls.begin(), rowLbls.end());
+
+    // String pool: "Unique_Trask\0B\0N_RepSold\0****\0F\0P_T3M3\0"
+    const std::string pool = std::string("Unique_Trask\0B\0N_RepSold\0****\0F\0P_T3M3\0", 39);
+    // Offsets: 0, 13, 15, 25, 30, 32
+    const uint16_t offs[6] = {0, 13, 15, 25, 30, 32};
+    for (uint16_t o : offs) pushU16(tda, o);
+    pushU16(tda, static_cast<uint16_t>(pool.size()));
+    tda.insert(tda.end(), pool.begin(), pool.end());
+
+    TwoDAReader r2da;
+    std::string err;
+    TEST_REQUIRE(r2da.loadFromBytes(tda, &err));
+    TEST_REQUIRE(r2da.rowCount() == 2 && r2da.colCount() == 3);
+    TEST_REQUIRE(r2da.getString(0, "label") == "Unique_Trask");
+    TEST_REQUIRE(r2da.getString(0, "modeltype") == "B");
+    TEST_REQUIRE(r2da.getString(0, "modela") == "N_RepSold");
+    TEST_REQUIRE(r2da.getString(1, "label") == ""); // "****" normalized to empty
+    TEST_REQUIRE(r2da.getString(1, "modela") == "P_T3M3");
+
+    // 2. Synthetic TLK V3.0 string table
+    std::vector<uint8_t> tlkBuf;
+    pushStr(tlkBuf, "TLK V3.0", 8);
+    pushU32(tlkBuf, 0);  // English
+    pushU32(tlkBuf, 1);  // 1 entry
+    pushU32(tlkBuf, 60); // stringsOffset = 20 + 40
+    const std::string line0 = "The Endar Spire is under attack!";
+    pushU32(tlkBuf, 0x07); // flags (text + sound)
+    pushStr(tlkBuf, "N_M1ANTRAS01", 16);
+    pushU32(tlkBuf, 0);
+    pushU32(tlkBuf, 0);
+    pushU32(tlkBuf, 0); // rel offset 0
+    pushU32(tlkBuf, static_cast<uint32_t>(line0.size()));
+    pushFloat(tlkBuf, 2.5f);
+    tlkBuf.insert(tlkBuf.end(), line0.begin(), line0.end());
+
+    TlkReader tlk;
+    TEST_REQUIRE(tlk.loadFromBytes(tlkBuf, &err));
+    TlkEntry te;
+    TEST_REQUIRE(tlk.getEntry(0, te));
+    TEST_REQUIRE(te.text == line0);
+    TEST_REQUIRE(te.soundResRef == "n_m1antras01");
+
+    // 3. Head-hook character welding + K3DE silent-node dialogue traversal & binary round-trip
+    ParsedModel bodyMdl;
+    bodyMdl.name = "n_repsold";
+    bodyMdl.hasHeadHook = true;
+    bodyMdl.headHookMtx = Mat4::fromTRS({0.0f, 0.05f, 1.55f}, {});
+    bodyMdl.vertices.push_back({0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+    bodyMdl.vertices.push_back({0.2f, 0.0f, 1.5f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f});
+    bodyMdl.vertices.push_back({0.0f, 0.2f, 1.5f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+    bodyMdl.indices = {0, 1, 2};
+    ParsedSubmesh bsub;
+    bsub.nodeName = "torso";
+    bsub.diffuseTex = "n_repsold01";
+    bsub.indexOffset = 0;
+    bsub.indexCount = 3;
+    bodyMdl.submeshes.push_back(bsub);
+
+    ParsedModel headMdl;
+    headMdl.name = "n_traskh";
+    headMdl.vertices.push_back({0.0f, 0.0f, 0.10f, 0.0f, 1.0f, 0.0f, 0.5f, 0.5f, 0.0f, 0.0f});
+    headMdl.vertices.push_back({0.1f, 0.0f, 0.25f, 0.0f, 1.0f, 0.0f, 0.6f, 0.6f, 0.0f, 0.0f});
+    headMdl.vertices.push_back({-0.1f, 0.0f, 0.25f, 0.0f, 1.0f, 0.0f, 0.4f, 0.6f, 0.0f, 0.0f});
+    headMdl.indices = {0, 1, 2};
+    ParsedSubmesh hsub;
+    hsub.nodeName = "head";
+    hsub.diffuseTex = "n_traskh";
+    hsub.indexOffset = 0;
+    hsub.indexCount = 3;
+    headMdl.submeshes.push_back(hsub);
+
+    MdlMdxReader::weldHeadAndOverrideTextures(bodyMdl, &headMdl, "n_repsold02", "");
+    TEST_REQUIRE(bodyMdl.submeshes.size() == 2);
+    TEST_REQUIRE(bodyMdl.submeshes[0].diffuseTex == "n_repsold02");
+    TEST_REQUIRE(bodyMdl.vertices.size() == 6);
+    TEST_REQUIRE(std::fabs(bodyMdl.vertices[3].pz - 1.65f) < 1e-4f); // 1.55 + 0.10
+
+    CookedModuleEntities pack;
+    CookedEntity ce;
+    ce.kind = EntityKind::Creature;
+    ce.tag = "end_trask";
+    ce.name = "Trask Ulgo";
+    ce.modelName = "chr_n_repsold_n_traskh";
+    ce.conversation = "end_trask01";
+    ce.position = {22.88f, 20.61f, -1.275f};
+    ce.yawRad = 1.96f;
+    pack.entities.push_back(ce);
+
+    CookedDialogue dlg;
+    dlg.resRef = "end_trask01";
+    dlg.startingEntries.push_back(0);
+    // Entry 0 is a silent script hub pointing via silent Reply 0 -> spoken Entry 1
+    dlg.entries.push_back({"end_trask", "", "", {0}});
+    dlg.entries.push_back({"end_trask", line0, "n_m1antras01", {1}});
+    dlg.replies.push_back({"", {1}});
+    dlg.replies.push_back({"Who are you?", {}});
+    pack.dialogues.push_back(dlg);
+
+    std::vector<uint8_t> k3deBytes;
+    TEST_REQUIRE(EntityIO::serializeK3DE(pack, k3deBytes));
+    CookedModuleEntities reloaded;
+    TEST_REQUIRE(EntityIO::deserializeK3DE(k3deBytes, reloaded, &err));
+    TEST_REQUIRE(reloaded.entities.size() == 1);
+    TEST_REQUIRE(reloaded.entities[0].name == "Trask Ulgo");
+    const CookedDialogue* foundDlg = reloaded.findDialogue("END_TRASK01");
+    TEST_REQUIRE(foundDlg != nullptr);
+    TEST_REQUIRE(foundDlg->resolveInitialEntry() == 1);
+    std::printf("[PASS] 2DA V2.b, TLK V3.0, headhook NPC welding, and K3DE entity/dialogue pipeline\n");
+}
+
 } // namespace
 
 int main() {
@@ -477,6 +599,7 @@ int main() {
     testTpcDxtAndPicaSwizzle();
     testBinaryKotORMdlMdxParser();
     testWalkmeshAndVisCulling();
+    testTwoDaTlkAndEntities();
     std::printf("All Odyssey -> New 3DS asset pipeline unit tests passed!\n");
     return 0;
 }

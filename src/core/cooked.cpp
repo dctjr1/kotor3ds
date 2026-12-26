@@ -1,5 +1,6 @@
 #include "odyssey/cooked.h"
 #include "odyssey/binary_reader.h"
+#include "odyssey/entities.h"
 #include "odyssey/walkmesh.h"
 
 #include <algorithm>
@@ -577,12 +578,66 @@ bool CookedIO::generateCleanRoomDemo(const std::string& outDir, std::string* err
     droid.submeshes.push_back(dsub);
     if (!saveK3DM(outDir + "/astro_droid.k3dm", droid, err)) return false;
 
-    // 7. Save module room layout manifest.lyt + walkable deck K3DW
+    // 6b. Build Cruiser Blast Door Model (demo_door.k3dm) spanning X in [-1.95, +1.95] at Y = 0
+    CookedModel doorMdl;
+    doorMdl.name = "demo_door";
+    doorMdl.classification = 2;
+    doorMdl.bbMin = {-1.95f, -0.10f, 0.0f};
+    doorMdl.bbMax = { 1.95f,  0.10f, 3.10f};
+    doorMdl.radius = 2.5f;
+    ParsedSubmesh doorSub;
+    doorSub.nodeName = "blast_panel";
+    doorSub.diffuseTex = "rep_wall01";
+    doorSub.lightmapped = false;
+    doorSub.indexOffset = 0;
+    appendQuad(doorMdl,
+               {-1.95f, -0.08f, 0.0f}, { 1.95f, -0.08f, 0.0f},
+               { 1.95f, -0.08f, 3.1f}, {-1.95f, -0.08f, 3.1f},
+               {0.0f, -1.0f, 0.0f}, 2.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    appendQuad(doorMdl,
+               { 1.95f,  0.08f, 0.0f}, {-1.95f,  0.08f, 0.0f},
+               {-1.95f,  0.08f, 3.1f}, { 1.95f,  0.08f, 3.1f},
+               {0.0f,  1.0f, 0.0f}, 2.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+    doorSub.indexCount = static_cast<uint32_t>(doorMdl.indices.size());
+    doorMdl.submeshes.push_back(doorSub);
+    if (!saveK3DM(outDir + "/demo_door.k3dm", doorMdl, err)) return false;
+
+    // 7. Save module room layout manifest.lyt, interactive entities/dialogue K3DE, and walkable deck K3DW
     RoomLayout lyt;
     lyt.rooms.push_back({"cruiser_rm01", {0.0f,  0.0f, 0.0f}});
     lyt.rooms.push_back({"cruiser_rm02", {0.0f, 10.0f, 0.0f}});
-    lyt.rooms.push_back({"astro_droid",  {0.6f,  8.5f, 0.0f}});
     if (!saveManifestLyt(outDir + "/manifest.lyt", lyt, err)) return false;
+
+    CookedModuleEntities demoEnts;
+    CookedEntity droidEnt;
+    droidEnt.kind = EntityKind::Creature;
+    droidEnt.tag = "t3_astro";
+    droidEnt.name = "Republic Utility Droid";
+    droidEnt.modelName = "astro_droid";
+    droidEnt.conversation = "demo_astro01";
+    droidEnt.position = {0.85f, 7.6f, 0.0f};
+    droidEnt.yawRad = 3.14159265f;
+    demoEnts.entities.push_back(droidEnt);
+
+    CookedEntity doorEnt;
+    doorEnt.kind = EntityKind::Door;
+    doorEnt.tag = "sec_bulkhead";
+    doorEnt.name = "Sector Bulkhead Door";
+    doorEnt.modelName = "demo_door";
+    doorEnt.position = {0.0f, 10.0f, 0.0f};
+    doorEnt.yawRad = 0.0f;
+    demoEnts.entities.push_back(doorEnt);
+
+    CookedDialogue demoDlg;
+    demoDlg.resRef = "demo_astro01";
+    demoDlg.startingEntries.push_back(0);
+    demoDlg.entries.push_back({"t3_astro", "BEEP-BOOP! [Alert: Hull breach detected in forward cruiser corridor. Bulkhead door sealed.]", "", {0, 1}});
+    demoDlg.entries.push_back({"t3_astro", "DWEE-BEEP! [Override accepted. Approach the bulkhead door and press A to slide it open!]", "", {}});
+    demoDlg.replies.push_back({"Transmit Republic security override code.", {1}});
+    demoDlg.replies.push_back({"Stand by, little droid. [End Dialogue]", {}});
+    demoEnts.dialogues.push_back(demoDlg);
+
+    if (!EntityIO::saveK3DE(outDir + "/module.k3de", demoEnts, err)) return false;
 
     CookedWalkmesh demoWm;
     demoWm.spawnPos = {0.0f, 1.5f, 0.0f};

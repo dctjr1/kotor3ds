@@ -1,9 +1,12 @@
 #include "odyssey/archive.h"
 #include "odyssey/binary_reader.h"
 #include "odyssey/cooked.h"
+#include "odyssey/entities.h"
 #include "odyssey/gff.h"
 #include "odyssey/mdl.h"
+#include "odyssey/tlk.h"
 #include "odyssey/tpc.h"
+#include "odyssey/twoda.h"
 #include "odyssey/walkmesh.h"
 
 #include <cstdio>
@@ -33,12 +36,13 @@ void printUsage(const char* prog) {
         "kotor3ds_cook — Odyssey Archive Extractor & New 3DS PICA200 Asset Cooker\n\n"
         "Usage:\n"
         "  %s gen-demo <out_dir>\n"
-        "      Generate clean-room procedural Republic Cruiser module (K3DM + K3DT + K3DW + LYT)\n\n"
+        "      Generate clean-room procedural Republic Cruiser module (K3DM + K3DT + K3DW + K3DE + LYT)\n\n"
         "  %s inspect <kotor_game_dir>\n"
         "      Inspect chitin.key, BIF archives, and available module .rim files\n\n"
-        "  %s cook-module <kotor_game_dir> <module_name> <out_dir> [--max-tex N] [--max-lm N]\n"
+        "  %s cook-module <kotor_game_dir> <module_name> <out_dir> [--max-tex N] [--max-lm N] [--max-ent-tex N]\n"
         "      Cook an entire KotOR module (e.g. end_m01aa, tar_m02aa) including GFF IFO spawn,\n"
-        "      room K3DM meshes, K3DT PICA200 textures, BWM .wok walkmesh (K3DW), and .vis graph\n\n"
+        "      room K3DM meshes, GIT doors/placeables/NPCs (body+head welded), DLG trees (K3DE),\n"
+        "      K3DT PICA200 textures, BWM .wok walkmesh (K3DW), and .vis portal graph\n\n"
         "  %s cook-model <kotor_game_dir> <model_resref> <out_dir> [--max-tex N]\n"
         "      Cook a single binary MDL/MDX model and all referenced TPC/TGA textures\n",
         prog, prog, prog, prog);
@@ -128,6 +132,63 @@ bool cookSingleModel(const ResourceManager& resMgr,
     return true;
 }
 
+bool cookEntityModelSpec(const ResourceManager& resMgr,
+                         const EntityModelBuildSpec& spec,
+                         uint16_t maxEntTexDim,
+                         const std::string& outDir,
+                         std::unordered_set<std::string>& cookedModels,
+                         std::unordered_set<std::string>& cookedTextures,
+                         size_t& totalVramBytes) {
+    if (spec.cookedModelName.empty() || spec.bodyModel.empty()) return false;
+    if (cookedModels.count(spec.cookedModelName)) return true;
+
+    std::vector<uint8_t> bodyMdl, bodyMdx;
+    std::string err;
+    if (!resMgr.loadResource({spec.bodyModel, ResType::Mdl}, bodyMdl, &err)) {
+        return false;
+    }
+    resMgr.loadResource({spec.bodyModel, ResType::Mdx}, bodyMdx, nullptr);
+
+    ParsedModel bodyParsed;
+    if (!MdlMdxReader::load(bodyMdl, bodyMdx, bodyParsed, &err)) {
+        return false;
+    }
+
+    ParsedModel headParsed;
+    const ParsedModel* headPtr = nullptr;
+    if (!spec.headModel.empty()) {
+        std::vector<uint8_t> headMdl, headMdx;
+        if (resMgr.loadResource({spec.headModel, ResType::Mdl}, headMdl, nullptr)) {
+            resMgr.loadResource({spec.headModel, ResType::Mdx}, headMdx, nullptr);
+            if (MdlMdxReader::load(headMdl, headMdx, headParsed, nullptr)) {
+                headPtr = &headParsed;
+            }
+        }
+    }
+
+    MdlMdxReader::weldHeadAndOverrideTextures(bodyParsed, headPtr, spec.bodyTexOverride, spec.headTexOverride);
+    bodyParsed.name = spec.cookedModelName;
+
+    std::string outPath = outDir + "/" + spec.cookedModelName + ".k3dm";
+    if (!CookedIO::saveK3DM(outPath, bodyParsed, &err)) {
+        return false;
+    }
+
+    cookedModels.insert(spec.cookedModelName);
+    for (const auto& sub : bodyParsed.submeshes) {
+        cookSingleTextureIfNeeded(resMgr, sub.diffuseTex, maxEntTexDim, /*isLightmap=*/false, outDir, cookedTextures, totalVramBytes);
+    }
+    return true;
+}
+
+bool loadTwoDAFromResMgr(const ResourceManager& mgr, const std::string& name, TwoDAReader& out2da) {
+    std::vector<uint8_t> bytes;
+    if (!mgr.loadResource({toLowerAscii(name), ResType::TwoDA}, bytes, nullptr)) {
+        return false;
+    }
+    return out2da.loadFromBytes(bytes, nullptr);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -179,14 +240,18 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Default N3DS 6MB VRAM-tuned dimensions: 256x256 diffuse (with hardware trilinear mipmaps) & 128x128 lightmap
-    uint16_t maxTexDim = 256;
-    uint16_t maxLmDim  = 128;
+    // Default N3DS VRAM-tuned dimensions:
+    // - 256x256 room diffuse (trilinear mipmaps), 128x128 lightmaps, 128x128 NPC/door/prop diffuse (trilinear mipmaps)
+    uint16_t maxTexDim    = 256;
+    uint16_t maxLmDim     = 128;
+    uint16_t maxEntTexDim = 128;
     for (int i = 5; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--max-tex") == 0) {
             maxTexDim = static_cast<uint16_t>(std::atoi(argv[++i]));
         } else if (std::strcmp(argv[i], "--max-lm") == 0) {
             maxLmDim = static_cast<uint16_t>(std::atoi(argv[++i]));
+        } else if (std::strcmp(argv[i], "--max-ent-tex") == 0) {
+            maxEntTexDim = static_cast<uint16_t>(std::atoi(argv[++i]));
         }
     }
 
@@ -268,16 +333,18 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        std::printf("Cooking module '%s' -> area '%s' (%zu rooms, maxTex=%u, maxLm=%u)...\n",
-                    modName.c_str(), areaResRef.c_str(), layout.rooms.size(), maxTexDim, maxLmDim);
+        std::printf("Cooking module '%s' -> area '%s' (%zu rooms, maxTex=%u, maxLm=%u, maxEntTex=%u)...\n",
+                    modName.c_str(), areaResRef.c_str(), layout.rooms.size(), maxTexDim, maxLmDim, maxEntTexDim);
 
         std::unordered_set<std::string> cookedTex;
+        std::unordered_set<std::string> cookedModels;
         size_t totalVram = 0;
         RoomLayout validRooms;
 
         for (const auto& rm : layout.rooms) {
             uint16_t roomIdx = static_cast<uint16_t>(validRooms.rooms.size());
             if (cookSingleModel(mgr, rm.modelName, maxTexDim, maxLmDim, outDir, cookedTex, totalVram)) {
+                cookedModels.insert(toLowerAscii(rm.modelName));
                 validRooms.rooms.push_back(rm);
 
                 // Extract room BWM V1.0 walkmesh (.wok) for floor collision & room tracking
@@ -288,7 +355,41 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 3. Save manifest.lyt, module.k3dw (walkmesh + spawn), and module.vis (visibility graph)
+        // 3. Extract & cook GIT doors, placeables, composite NPCs (body+head), waypoints, and DLG trees!
+        TwoDAReader app2da, heads2da, plc2da, doors2da;
+        loadTwoDAFromResMgr(mgr, "appearance", app2da);
+        loadTwoDAFromResMgr(mgr, "heads", heads2da);
+        loadTwoDAFromResMgr(mgr, "placeables", plc2da);
+        loadTwoDAFromResMgr(mgr, "genericdoors", doors2da);
+
+        TlkReader tlk;
+        const TlkReader* tlkPtr = nullptr;
+        if (tlk.loadFromFile(gameDir + "/dialog.tlk") || tlk.loadFromFile(gameDir + "/Dialog.tlk")) {
+            tlkPtr = &tlk;
+        }
+
+        CookedModuleEntities entPack;
+        std::vector<EntityModelBuildSpec> entSpecs;
+        if (EntityIO::extractModuleEntities(mgr, areaResRef, app2da, heads2da, plc2da, doors2da, tlkPtr, entPack, entSpecs, nullptr)) {
+            size_t cookedEntModels = 0;
+            for (const auto& spec : entSpecs) {
+                if (cookEntityModelSpec(mgr, spec, maxEntTexDim, outDir, cookedModels, cookedTex, totalVram)) {
+                    ++cookedEntModels;
+                }
+            }
+            size_t nDoors = 0, nPlc = 0, nCre = 0, nWp = 0;
+            for (const auto& e : entPack.entities) {
+                if (e.kind == EntityKind::Door) ++nDoors;
+                else if (e.kind == EntityKind::Placeable) ++nPlc;
+                else if (e.kind == EntityKind::Creature) ++nCre;
+                else if (e.kind == EntityKind::Waypoint) ++nWp;
+            }
+            EntityIO::saveK3DE(outDir + "/module.k3de", entPack, nullptr);
+            std::printf("  [git] Baked %zu doors, %zu placeables, %zu NPCs, %zu waypoints (%zu unique entity models, %zu DLG trees) into module.k3de\n",
+                        nDoors, nPlc, nCre, nWp, cookedEntModels, entPack.dialogues.size());
+        }
+
+        // 4. Save manifest.lyt, module.k3dw (walkmesh + spawn), and module.vis (visibility graph)
         CookedIO::saveManifestLyt(outDir + "/manifest.lyt", validRooms, &err);
         if (!cookedWm.walkableTris.empty()) {
             WalkmeshIO::saveK3DW(outDir + "/module.k3dw", cookedWm, &err);
@@ -306,7 +407,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::printf("Done! Cooked %zu/%zu rooms, %zu unique textures, %.2f MB PICA200 VRAM (N3DS dedicated VRAM: 6.00 MB)\n",
+        std::printf("Done! Cooked %zu/%zu rooms, %zu unique textures, %.2f MB total texture footprint (N3DS: 6.00 MB VRAM + 32 MB DMA FCRAM)\n",
                     validRooms.rooms.size(), layout.rooms.size(), cookedTex.size(),
                     totalVram / (1024.0 * 1024.0));
         return 0;

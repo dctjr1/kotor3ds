@@ -23,6 +23,8 @@ cooked/
 *.wav
 *.k3dt
 *.k3dm
+*.k3dw
+*.k3de
 *.cia
 *.3dsx
 *.smdh

@@ -41,6 +41,8 @@ struct ParsedModel {
     Vec3 bbMax {0.0f, 0.0f, 0.0f};
     float radius {1.0f};
     uint32_t totalNodes {0};
+    bool hasHeadHook {false};
+    Mat4 headHookMtx {Mat4::identity()};
 
     std::vector<OdysseyVertex> vertices;
     std::vector<uint16_t> indices;
@@ -54,6 +56,12 @@ public:
                      const std::vector<uint8_t>& mdxBytes,
                      ParsedModel& outModel,
                      std::string* err = nullptr);
+
+    // Welds an NPC/player head model onto body's 'headhook' transform and applies optional texture overrides
+    static void weldHeadAndOverrideTextures(ParsedModel& body,
+                                            const ParsedModel* head,
+                                            const std::string& bodyTexOverride = "",
+                                            const std::string& headTexOverride = "");
 };
 
 struct LayoutRoom {

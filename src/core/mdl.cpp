@@ -184,6 +184,11 @@ private:
         std::string nodeName = (nameIndex < _nodeNames.size()) ? _nodeNames[nameIndex] : "node";
         Mat4 worldMtx = parentWorld * Mat4::fromTRS(restPos, restRot);
 
+        if (nodeName == "headhook") {
+            _out.hasHeadHook = true;
+            _out.headHookMtx = worldMtx;
+        }
+
         // Read child pointer list now before any subheaders alter _mdl cursor
         std::vector<uint32_t> childOffsets;
         if (childArray.count > 0) {
@@ -273,16 +278,17 @@ private:
             return false;
         }
 
-        // Skip non-rendered collision/walkmesh helper meshes
+        // Skip non-rendered collision/walkmesh/door-portal helper meshes
         const bool isWalkmesh = (flags & MdlNodeFlags::AABB) != 0;
-        if (renderFlag == 0 || (isWalkmesh && tex1.empty()) || numVertices == 0) {
+        const bool isUntexturedPortal = tex1.empty() &&
+            (nodeName == "trans" || nodeName.find("ignore") != std::string::npos);
+        if (renderFlag == 0 || (isWalkmesh && tex1.empty()) || isUntexturedPortal || numVertices == 0) {
             return true;
         }
 
-        // Skin meshes have vertex coordinates stored in bind space (model space), while rigid meshes are in node space
-        const bool isSkin = (flags & MdlNodeFlags::Skin) != 0;
+        // In Odyssey binary MDLs, both rigid and skin mesh vertices are authored in their node's rest space
         const bool isSaber = (flags & MdlNodeFlags::Saber) != 0;
-        const Mat4 xform = isSkin ? Mat4::identity() : worldMtx;
+        const Mat4& xform = worldMtx;
 
         std::vector<OdysseyVertex> localVerts;
 
@@ -442,6 +448,81 @@ bool MdlMdxReader::load(const std::vector<uint8_t>& mdlBytes,
                         std::string* err) {
     MdlParserImpl parser(mdlBytes, mdxBytes, outModel, err);
     return parser.parse();
+}
+
+void MdlMdxReader::weldHeadAndOverrideTextures(ParsedModel& body,
+                                               const ParsedModel* head,
+                                               const std::string& bodyTexOverride,
+                                               const std::string& headTexOverride) {
+    auto findPrimaryTex = [](const ParsedModel& m, const char* preferredNode) -> std::string {
+        for (const auto& s : m.submeshes) {
+            if (!s.diffuseTex.empty() && s.nodeName.find(preferredNode) != std::string::npos) {
+                return s.diffuseTex;
+            }
+        }
+        std::string best;
+        uint32_t bestCount = 0;
+        for (const auto& s : m.submeshes) {
+            if (!s.diffuseTex.empty() && s.indexCount >= bestCount) {
+                bestCount = s.indexCount;
+                best = s.diffuseTex;
+            }
+        }
+        return best;
+    };
+
+    if (!bodyTexOverride.empty()) {
+        std::string lowBodyTex = toLowerAscii(bodyTexOverride);
+        std::string primary = findPrimaryTex(body, "torso");
+        for (auto& s : body.submeshes) {
+            if (!s.diffuseTex.empty() && (s.diffuseTex == primary || primary.empty())) {
+                s.diffuseTex = lowBodyTex;
+            }
+        }
+    }
+
+    if (!head || head->vertices.empty() || head->indices.empty()) {
+        return;
+    }
+    if (body.vertices.size() + head->vertices.size() > 65535) {
+        return;
+    }
+
+    std::string headPrimary = findPrimaryTex(*head, "head");
+    std::string lowHeadTex = toLowerAscii(headTexOverride);
+
+    const Mat4 hookMtx = body.hasHeadHook
+        ? body.headHookMtx
+        : Mat4::fromTRS({0.0f, 0.04f, 1.54f}, {});
+
+    uint16_t baseVertex = static_cast<uint16_t>(body.vertices.size());
+    for (const auto& hv : head->vertices) {
+        Vec3 wp = hookMtx.transformPoint({hv.px, hv.py, hv.pz});
+        Vec3 wn = hookMtx.transformNormal({hv.nx, hv.ny, hv.nz});
+        body.vertices.push_back({wp.x, wp.y, wp.z, wn.x, wn.y, wn.z, hv.u0, hv.v0, hv.u1, hv.v1});
+        body.bbMin.x = std::min(body.bbMin.x, wp.x);
+        body.bbMin.y = std::min(body.bbMin.y, wp.y);
+        body.bbMin.z = std::min(body.bbMin.z, wp.z);
+        body.bbMax.x = std::max(body.bbMax.x, wp.x);
+        body.bbMax.y = std::max(body.bbMax.y, wp.y);
+        body.bbMax.z = std::max(body.bbMax.z, wp.z);
+    }
+
+    for (const auto& hs : head->submeshes) {
+        ParsedSubmesh ns = hs;
+        if (!lowHeadTex.empty() && !ns.diffuseTex.empty() && ns.diffuseTex == headPrimary) {
+            ns.diffuseTex = lowHeadTex;
+        }
+        uint32_t newOff = static_cast<uint32_t>(body.indices.size());
+        for (uint32_t k = 0; k < hs.indexCount && (hs.indexOffset + k) < head->indices.size(); ++k) {
+            body.indices.push_back(static_cast<uint16_t>(baseVertex + head->indices[hs.indexOffset + k]));
+        }
+        ns.indexOffset = newOff;
+        body.submeshes.push_back(std::move(ns));
+    }
+
+    Vec3 ext = body.bbMax - body.bbMin;
+    body.radius = 0.5f * std::sqrt(ext.x * ext.x + ext.y * ext.y + ext.z * ext.z);
 }
 
 bool LytReader::loadBytes(const std::vector<uint8_t>& bytes, RoomLayout& outLayout, std::string* err) {

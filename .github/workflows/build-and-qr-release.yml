@@ -1,0 +1,103 @@
+name: Build N3DS & Publish FBI QR Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag to publish with FBI QR code (e.g. v0.1.0-m1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Host Cooker & Run Unit Tests
+        run: |
+          cmake -S . -B build-host -GNinja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Generate Clean-Room RomFS Demo Assets
+        run: |
+          mkdir -p romfs/demo
+          ./build-host/kotor3ds_cook gen-demo romfs/demo
+
+      - name: Cross-Compile New 3DS Homebrew (kotor3ds.3dsx)
+        run: |
+          docker run --rm -u "$(id -u):$(id -g)" \
+            -v "$PWD:/workspace" -w /workspace \
+            devkitpro/devkitarm:latest \
+            bash -c 'cmake -S /workspace -B /workspace/build-3ds -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build /workspace/build-3ds -j$(nproc)'
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kotor3ds-n3ds-build
+          path: |
+            build-3ds/kotor3ds.3dsx
+            build-3ds/kotor3ds.smdh
+            build-host/kotor3ds_cook
+
+      - name: Determine Release Tag
+        id: tag
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            echo "tag_name=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            echo "tag_name=${{ inputs.release_tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_name=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate FBI Install QR Code PNG
+        if: steps.tag.outputs.tag_name != ''
+        run: |
+          python3 -m pip install --quiet "qrcode[pil]"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.tag.outputs.tag_name }}/kotor3ds.3dsx"
+          python3 -c "
+          import qrcode
+          url = '${DOWNLOAD_URL}'
+          img = qrcode.make(url, box_size=10, border=4)
+          img.save('build-3ds/kotor3ds_fbi_qr.png')
+          print('Generated FBI QR code for:', url)
+          "
+
+      - name: Publish GitHub Release with FBI QR Code
+        if: steps.tag.outputs.tag_name != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag_name }}"
+          QR_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds_fbi_qr.png"
+          DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds.3dsx"
+          NOTES=$(cat <<EOF
+          ## KotOR New 3DS (\`kotor3ds\`) — ${TAG}
+
+          ### Wireless Install via FBI QR Code (No SD Card Removal)
+          1. Open **FBI** on your New 3DS.
+          2. Select **Remote Install → Scan QR Code**.
+          3. Point your New 3DS camera at the QR code below to install \`kotor3ds.3dsx\` directly to \`sdmc:/3ds/kotor3ds.3dsx\`:
+
+          ![FBI Install QR Code](${QR_URL})
+
+          Direct URL: \`${DL_URL}\`
+          EOF
+          )
+          gh release create "${TAG}" \
+            build-3ds/kotor3ds.3dsx \
+            build-3ds/kotor3ds.smdh \
+            build-3ds/kotor3ds_fbi_qr.png \
+            --title "kotor3ds ${TAG}" \
+            --notes "${NOTES}"

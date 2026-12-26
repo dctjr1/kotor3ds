@@ -1,0 +1,27 @@
+# Build directories & generated RomFS
+build-*/
+build/
+romfs/
+sdcard_out/
+
+# Strictly block all retail/copyrighted BioWare KotOR game assets & cooked retail files
+game/
+swkotor/
+cooked/
+*.key
+*.bif
+*.rim
+*.erf
+*.mod
+*.tlk
+*.tpc
+*.mdl
+*.mdx
+*.ncs
+*.bik
+*.wav
+*.k3dt
+*.k3dm
+*.cia
+*.3dsx
+*.smdh

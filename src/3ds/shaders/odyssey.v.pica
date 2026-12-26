@@ -1,0 +1,76 @@
+; odyssey.v.pica — DMP PICA200 Vertex Shader for KotOR New 3DS (Odyssey Engine)
+; Supports Z-up world space, directional + ambient vertex lighting, and dual UV stages
+; (texcoord0 = diffuse TPC, texcoord1 = lightmap TPC)
+
+; Uniforms
+.fvec projection[4], viewMtx[4], modelMtx[4]
+.fvec lightDir, matAmbient, matDiffuse
+
+; Constants
+.constf consts(0.0, 1.0, 0.35, 0.65)
+.alias zeros consts.xxxx
+.alias ones  consts.yyyy
+
+; Outputs
+.out outpos position
+.out outtc0 texcoord0
+.out outtc1 texcoord1
+.out outclr color
+
+; Inputs (matches 40-byte OdysseyVertex layout)
+.alias inpos v0
+.alias innrm v1
+.alias intc0 v2
+.alias intc1 v3
+
+.proc main
+    ; r0 = vec4(inpos.xyz, 1.0)
+    mov r0.xyz, inpos
+    mov r0.w,   ones
+
+    ; r1 = modelMtx * r0 (World Position)
+    dp4 r1.x, modelMtx[0], r0
+    dp4 r1.y, modelMtx[1], r0
+    dp4 r1.z, modelMtx[2], r0
+    dp4 r1.w, modelMtx[3], r0
+
+    ; r2 = viewMtx * r1 (Eye Position)
+    dp4 r2.x, viewMtx[0], r1
+    dp4 r2.y, viewMtx[1], r1
+    dp4 r2.z, viewMtx[2], r1
+    dp4 r2.w, viewMtx[3], r1
+
+    ; outpos = projection * r2 (Clip Position)
+    dp4 outpos.x, projection[0], r2
+    dp4 outpos.y, projection[1], r2
+    dp4 outpos.z, projection[2], r2
+    dp4 outpos.w, projection[3], r2
+
+    ; Pass through diffuse & lightmap UVs
+    mov outtc0, intc0
+    mov outtc1, intc1
+
+    ; Transform normal into world space: r1.xyz = normalize(mat3(modelMtx) * innrm)
+    mov r0.xyz, innrm
+    mov r0.w,   zeros
+    dp4 r1.x, modelMtx[0], r0
+    dp4 r1.y, modelMtx[1], r0
+    dp4 r1.z, modelMtx[2], r0
+    mov r1.w, zeros
+
+    dp3 r2, r1, r1
+    max r2, consts.xxxx, r2
+    rsq r2, r2
+    mul r1, r1, r2
+
+    ; Lambertian NdotL = max(0.0, dot(lightDir, worldNormal))
+    dp3 r0.x, lightDir, r1
+    max r0.x, zeros, r0.x
+
+    ; color = clamp(matAmbient + r0.xxxx * matDiffuse, 0.0, 1.0)
+    mov r3, matAmbient
+    mad r3, r0.xxxx, matDiffuse, r3
+    min outclr, ones, r3
+
+    end
+.end

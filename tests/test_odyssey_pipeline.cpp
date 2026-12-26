@@ -1,0 +1,391 @@
+#include "odyssey/archive.h"
+#include "odyssey/binary_reader.h"
+#include "odyssey/cooked.h"
+#include "odyssey/mdl.h"
+#include "odyssey/tpc.h"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#include <sys/stat.h>
+
+#define TEST_REQUIRE(expr)                                                                 \
+    do {                                                                                   \
+        if (!(expr)) {                                                                     \
+            std::fprintf(stderr, "TEST FAILED at %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            std::abort();                                                                  \
+        }                                                                                  \
+    } while (0)
+
+using namespace odyssey;
+
+namespace {
+
+void pushU16(std::vector<uint8_t>& b, uint16_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+void pushU32(std::vector<uint8_t>& b, uint32_t v) {
+    b.push_back(static_cast<uint8_t>(v & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    b.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+void writeU32At(std::vector<uint8_t>& b, size_t pos, uint32_t v) {
+    b[pos + 0] = static_cast<uint8_t>(v & 0xFFu);
+    b[pos + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    b[pos + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    b[pos + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void pushFloat(std::vector<uint8_t>& b, float f) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &f, 4);
+    pushU32(b, bits);
+}
+
+void pushStr(std::vector<uint8_t>& b, const std::string& s, size_t fixedLen) {
+    for (size_t i = 0; i < fixedLen; ++i) {
+        b.push_back(i < s.size() ? static_cast<uint8_t>(s[i]) : 0u);
+    }
+}
+
+void testRimAndErfArchives() {
+    const std::string lytPayload =
+        "beginlayout\n"
+        "   roomcount 2\n"
+        "      end_m01aa_01a 0.0 0.0 0.0\n"
+        "      end_m01aa_01b 0.0 12.5 0.0\n"
+        "donelayout\n";
+
+    std::vector<uint8_t> rimBuf;
+    pushStr(rimBuf, "RIM V1.0", 8);
+    pushU32(rimBuf, 0);
+    pushU32(rimBuf, 1);
+    pushU32(rimBuf, 120);
+    rimBuf.resize(120, 0);
+
+    uint32_t dataOff = 120 + 32;
+    pushStr(rimBuf, "END_M01AA", 16);
+    pushU16(rimBuf, static_cast<uint16_t>(ResType::Lyt));
+    pushU32(rimBuf, 0);
+    pushU16(rimBuf, 0);
+    pushU32(rimBuf, dataOff);
+    pushU32(rimBuf, static_cast<uint32_t>(lytPayload.size()));
+    rimBuf.insert(rimBuf.end(), lytPayload.begin(), lytPayload.end());
+
+    RimArchive rim;
+    std::string err;
+    TEST_REQUIRE(rim.loadFromMemory(rimBuf, &err));
+    TEST_REQUIRE(rim.contains({"end_m01aa", ResType::Lyt}));
+
+    std::vector<uint8_t> extracted;
+    TEST_REQUIRE(rim.extract({"end_m01aa", ResType::Lyt}, extracted, &err));
+
+    RoomLayout layout;
+    TEST_REQUIRE(LytReader::loadBytes(extracted, layout, &err));
+    TEST_REQUIRE(layout.rooms.size() == 2);
+    TEST_REQUIRE(layout.rooms[0].modelName == "end_m01aa_01a");
+    TEST_REQUIRE(layout.rooms[1].modelName == "end_m01aa_01b");
+    TEST_REQUIRE(std::fabs(layout.rooms[1].position.y - 12.5f) < 1e-4f);
+
+    std::vector<uint8_t> erfBuf;
+    pushStr(erfBuf, "ERF V1.0", 8);
+    pushU32(erfBuf, 0);
+    pushU32(erfBuf, 0);
+    pushU32(erfBuf, 1);
+    pushU32(erfBuf, 160);
+    pushU32(erfBuf, 160);
+    pushU32(erfBuf, 184);
+    erfBuf.resize(160, 0);
+
+    pushStr(erfBuf, "lda_wall01", 16);
+    pushU32(erfBuf, 0);
+    pushU16(erfBuf, static_cast<uint16_t>(ResType::Txi));
+    pushU16(erfBuf, 0);
+
+    const std::string txiStr = "envmaptexture CM_BareMetal\n";
+    pushU32(erfBuf, 192);
+    pushU32(erfBuf, static_cast<uint32_t>(txiStr.size()));
+    erfBuf.insert(erfBuf.end(), txiStr.begin(), txiStr.end());
+
+    ErfArchive erf;
+    TEST_REQUIRE(erf.loadFromMemory(erfBuf, &err));
+    TEST_REQUIRE(erf.contains({"lda_wall01", ResType::Txi}));
+    std::vector<uint8_t> outTxi;
+    TEST_REQUIRE(erf.extract({"lda_wall01", ResType::Txi}, outTxi, &err));
+    TEST_REQUIRE(std::string(outTxi.begin(), outTxi.end()) == txiStr);
+    std::printf("[PASS] RIM V1.0, ERF V1.0, and LYT parsing\n");
+}
+
+void testKeyBifRoundTrip() {
+    mkdir("/tmp/kotor3ds_test_game", 0755);
+    mkdir("/tmp/kotor3ds_test_game/data", 0755);
+
+    const std::string payload = "HELLO_ODYSSEY_BIF";
+    std::vector<uint8_t> bif;
+    pushStr(bif, "BIFFV1  ", 8);
+    pushU32(bif, 1);
+    pushU32(bif, 0);
+    pushU32(bif, 20);
+    pushU32(bif, 0);
+    pushU32(bif, 36);
+    pushU32(bif, static_cast<uint32_t>(payload.size()));
+    pushU32(bif, static_cast<uint32_t>(ResType::Txt));
+    bif.insert(bif.end(), payload.begin(), payload.end());
+
+    FILE* bf = std::fopen("/tmp/kotor3ds_test_game/data/models.bif", "wb");
+    TEST_REQUIRE(bf != nullptr);
+    std::fwrite(bif.data(), 1, bif.size(), bf);
+    std::fclose(bf);
+
+    const std::string bifName = "data\\models.bif";
+    std::vector<uint8_t> key;
+    pushStr(key, "KEY V1  ", 8);
+    pushU32(key, 1);
+    pushU32(key, 1);
+    pushU32(key, 64);
+    pushU32(key, 96);
+    key.resize(64, 0);
+
+    pushU32(key, static_cast<uint32_t>(bif.size()));
+    pushU32(key, 76);
+    pushU16(key, static_cast<uint16_t>(bifName.size()));
+    pushU16(key, 1);
+    pushStr(key, bifName, 20);
+
+    pushStr(key, "TEST_RES", 16);
+    pushU16(key, static_cast<uint16_t>(ResType::Txt));
+    pushU32(key, (0u << 20) | 0u);
+
+    KeyBifArchive kb;
+    std::string err;
+    TEST_REQUIRE(kb.loadKeyFromMemory(key, "/tmp/kotor3ds_test_game", &err));
+    TEST_REQUIRE(kb.contains({"test_res", ResType::Txt}));
+
+    std::vector<uint8_t> extracted;
+    TEST_REQUIRE(kb.extract({"test_res", ResType::Txt}, extracted, &err));
+    TEST_REQUIRE(std::string(extracted.begin(), extracted.end()) == payload);
+    std::printf("[PASS] KEY V1 + BIFFV1 case-normalized extraction\n");
+}
+
+void testTpcDxtAndPicaSwizzle() {
+    std::vector<uint8_t> tpc(128, 0);
+    tpc[0] = 32;
+    tpc[8] = 8;
+    tpc[10] = 8;
+    tpc[12] = 2;
+    tpc[13] = 1;
+
+    const uint16_t colors[4] = {0xF800u, 0x07E0u, 0x001Fu, 0xFFFFu};
+    for (int i = 0; i < 4; ++i) {
+        pushU16(tpc, colors[i]);
+        pushU16(tpc, 0x0000u);
+        pushU32(tpc, 0x00000000u);
+    }
+    const std::string txi = "bumpmapscaling 1";
+    tpc.insert(tpc.end(), txi.begin(), txi.end());
+
+    DecodedImage img;
+    std::string err;
+    TEST_REQUIRE(TpcReader::decodeTpc(tpc, img, &err));
+    TEST_REQUIRE(img.width == 8 && img.height == 8);
+    TEST_REQUIRE(!img.hasAlpha);
+    TEST_REQUIRE(img.txiText == txi);
+    TEST_REQUIRE(img.rgba[0] >= 248 && img.rgba[1] == 0 && img.rgba[2] == 0);
+    TEST_REQUIRE(img.rgba[4 * 4 + 0] == 0 && img.rgba[4 * 4 + 1] >= 252 && img.rgba[4 * 4 + 2] == 0);
+
+    CookedTexture cooked = CookedIO::cookImage(img, 256);
+    TEST_REQUIRE(cooked.format == PicaTexFormat::RGB565);
+    TEST_REQUIRE(cooked.swizzledData.size() == 8 * 8 * 2);
+
+    std::vector<uint8_t> k3dtBytes;
+    CookedIO::serializeK3DT(cooked, k3dtBytes);
+    CookedTexture reloaded;
+    TEST_REQUIRE(CookedIO::deserializeK3DT(k3dtBytes, reloaded, &err));
+
+    DecodedImage unswizzled = TpcReader::unswizzlePica200(
+        reloaded.width, reloaded.height, reloaded.format, reloaded.swizzledData);
+    TEST_REQUIRE(unswizzled.rgba[0] >= 248 && unswizzled.rgba[1] == 0);
+    TEST_REQUIRE(unswizzled.rgba[4 * 4 + 1] >= 252 && unswizzled.rgba[4 * 4 + 0] == 0);
+    std::printf("[PASS] TPC DXT1 decode, TXI extraction, and PICA200 8x8 Morton swizzle round-trip\n");
+}
+
+void testBinaryKotORMdlMdxParser() {
+    std::vector<uint8_t> mdx;
+    const float verts[3][8] = {
+        {0.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f},
+        {2.0f, 0.0f, 0.0f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f},
+        {0.0f, 3.0f, 0.0f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f}
+    };
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 8; ++j) {
+            pushFloat(mdx, verts[i][j]);
+        }
+    }
+
+    std::vector<uint8_t> data;
+
+    // Geometry Header (80 bytes, rel 0..80)
+    pushU32(data, kMdlModelFuncPtr1KotorPC);
+    pushU32(data, kMdlModelFuncPtr2KotorPC);
+    pushStr(data, "test_spire_rm", 32);
+    size_t patchOffRootNode = data.size();
+    pushU32(data, 0); // patched below
+    pushU32(data, 1); // numNodes = 1
+    for (int i = 0; i < 6; ++i) pushU32(data, 0);
+    pushU32(data, 0);
+    data.push_back(2);
+    data.push_back(0); data.push_back(0); data.push_back(0);
+    TEST_REQUIRE(data.size() == 80);
+
+    // Model Header (116 bytes, rel 80..196)
+    data.push_back(2);
+    data.push_back(0);
+    data.push_back(0);
+    data.push_back(1);
+    pushU32(data, 0);
+    pushU32(data, 0); pushU32(data, 0); pushU32(data, 0); // animArrayDef
+    pushU32(data, 0);
+    pushFloat(data, 0.0f); pushFloat(data, 0.0f); pushFloat(data, 0.0f);
+    pushFloat(data, 2.0f); pushFloat(data, 3.0f); pushFloat(data, 0.0f);
+    pushFloat(data, 2.5f);
+    pushFloat(data, 1.0f);
+    pushStr(data, "NULL", 32);
+    size_t patchOffAnimRoot = data.size();
+    pushU32(data, 0); // offAnimRoot patched below
+    pushU32(data, 0);
+    pushU32(data, static_cast<uint32_t>(mdx.size()));
+    pushU32(data, 0);
+    size_t patchNameArrOff = data.size();
+    pushU32(data, 0); // nameArrayDef.offset patched below
+    pushU32(data, 1);
+    pushU32(data, 1);
+    TEST_REQUIRE(data.size() == 196);
+
+    // Name offset table
+    uint32_t nameArrOff = static_cast<uint32_t>(data.size());
+    writeU32At(data, patchNameArrOff, nameArrOff);
+    pushU32(data, nameArrOff + 4);
+    pushStr(data, "root_floor_mesh", 32);
+
+    // Root Node Header (80 bytes)
+    uint32_t offRootNode = static_cast<uint32_t>(data.size());
+    writeU32At(data, patchOffRootNode, offRootNode);
+    writeU32At(data, patchOffAnimRoot, offRootNode);
+
+    pushU16(data, MdlNodeFlags::Header | MdlNodeFlags::Mesh);
+    pushU16(data, 0);
+    pushU16(data, 0);
+    pushU16(data, 0);
+    pushU32(data, 0);
+    pushU32(data, 0);
+    pushFloat(data, 1.0f); pushFloat(data, 2.0f); pushFloat(data, 0.5f);
+    pushFloat(data, 1.0f); pushFloat(data, 0.0f); pushFloat(data, 0.0f); pushFloat(data, 0.0f);
+    for (int i = 0; i < 9; ++i) pushU32(data, 0);
+
+    // Common KotOR 1 Mesh Header (332 bytes)
+    pushU32(data, 4216656u);
+    pushU32(data, 4216672u);
+    size_t patchFaceArrOff = data.size();
+    pushU32(data, 0); pushU32(data, 1); pushU32(data, 1);
+    for (int i = 0; i < 6; ++i) pushFloat(data, 0.0f);
+    pushFloat(data, 2.5f);
+    for (int i = 0; i < 3; ++i) pushFloat(data, 0.0f);
+    pushFloat(data, 0.9f); pushFloat(data, 0.9f); pushFloat(data, 1.0f);
+    pushFloat(data, 0.3f); pushFloat(data, 0.3f); pushFloat(data, 0.3f);
+    pushU32(data, 0);
+    pushStr(data, "LDA_Floor01", 32);
+    pushStr(data, "LDA_Floor01_LM", 32);
+    pushStr(data, "", 12);
+    pushStr(data, "", 12);
+    pushU32(data, 0); pushU32(data, 0); pushU32(data, 0);
+    size_t patchIdxOffArr = data.size();
+    pushU32(data, 0); pushU32(data, 1); pushU32(data, 1);
+    pushU32(data, 0); pushU32(data, 0); pushU32(data, 0);
+    for (int i = 0; i < 20; ++i) data.push_back(0);
+    pushU32(data, 0);
+    for (int i = 0; i < 4; ++i) pushFloat(data, 0.0f);
+    pushU32(data, 32);
+    pushU32(data, 0x23);
+    pushU32(data, 0);
+    pushU32(data, 12);
+    pushU32(data, 0xFFFFFFFFu);
+    pushU32(data, 24);
+    pushU32(data, 0xFFFFFFFFu);
+    for (int i = 0; i < 6; ++i) pushU32(data, 0xFFFFFFFFu);
+    pushU16(data, 3);
+    pushU16(data, 2);
+    data.push_back(1);
+    data.push_back(0);
+    data.push_back(0);
+    data.push_back(0);
+    data.push_back(0);
+    data.push_back(1);
+    data.push_back(0); data.push_back(0);
+    pushFloat(data, 3.0f);
+    pushU32(data, 0);
+    pushU32(data, 0);
+    pushU32(data, 0);
+
+    // 1 Face (32 bytes)
+    uint32_t offFaceArr = static_cast<uint32_t>(data.size());
+    writeU32At(data, patchFaceArrOff, offFaceArr);
+    pushFloat(data, 0.0f); pushFloat(data, 0.0f); pushFloat(data, 1.0f);
+    pushFloat(data, 0.0f);
+    pushU32(data, 0);
+    pushU16(data, 0xFFFFu); pushU16(data, 0xFFFFu); pushU16(data, 0xFFFFu);
+    pushU16(data, 0); pushU16(data, 1); pushU16(data, 2);
+
+    // indicesOffsetArrayDef payload
+    uint32_t offIdxPtr = static_cast<uint32_t>(data.size());
+    writeU32At(data, patchIdxOffArr, offIdxPtr);
+    pushU32(data, offIdxPtr + 4);
+    pushU16(data, 0); pushU16(data, 1); pushU16(data, 2);
+
+    std::vector<uint8_t> mdl;
+    pushU32(mdl, 0);
+    pushU32(mdl, static_cast<uint32_t>(data.size()));
+    pushU32(mdl, static_cast<uint32_t>(mdx.size()));
+    mdl.insert(mdl.end(), data.begin(), data.end());
+
+    ParsedModel parsed;
+    std::string err;
+    TEST_REQUIRE(MdlMdxReader::load(mdl, mdx, parsed, &err));
+    TEST_REQUIRE(parsed.name == "test_spire_rm");
+    TEST_REQUIRE(!parsed.isTSL);
+    TEST_REQUIRE(parsed.submeshes.size() == 1);
+    TEST_REQUIRE(parsed.submeshes[0].diffuseTex == "lda_floor01");
+    TEST_REQUIRE(parsed.submeshes[0].lightmapTex == "lda_floor01_lm");
+    TEST_REQUIRE(parsed.submeshes[0].lightmapped);
+    TEST_REQUIRE(parsed.vertices.size() == 3);
+    TEST_REQUIRE(parsed.indices.size() == 3);
+    TEST_REQUIRE(std::fabs(parsed.vertices[1].px - 3.0f) < 1e-4f);
+    TEST_REQUIRE(std::fabs(parsed.vertices[1].py - 2.0f) < 1e-4f);
+    TEST_REQUIRE(std::fabs(parsed.vertices[1].pz - 0.5f) < 1e-4f);
+
+    std::vector<uint8_t> k3dmBytes;
+    CookedIO::serializeK3DM(parsed, k3dmBytes);
+    CookedModel reloaded;
+    TEST_REQUIRE(CookedIO::deserializeK3DM(k3dmBytes, reloaded, &err));
+    TEST_REQUIRE(reloaded.name == "test_spire_rm");
+    TEST_REQUIRE(reloaded.vertices.size() == 3);
+    TEST_REQUIRE(reloaded.submeshes[0].diffuseTex == "lda_floor01");
+    std::printf("[PASS] Binary KotOR 1 MDL+MDX hierarchy parser & K3DM round-trip\n");
+}
+
+} // namespace
+
+int main() {
+    testRimAndErfArchives();
+    testKeyBifRoundTrip();
+    testTpcDxtAndPicaSwizzle();
+    testBinaryKotORMdlMdxParser();
+    std::printf("All Odyssey -> New 3DS asset pipeline unit tests passed!\n");
+    return 0;
+}

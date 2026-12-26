@@ -1,0 +1,75 @@
+#pragma once
+
+#include "odyssey/types.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace odyssey {
+
+// Interleaved 40-byte vertex ready for PICA200 VBO upload
+struct OdysseyVertex {
+    float px, py, pz;    // 12B: position (model space)
+    float nx, ny, nz;    // 12B: normal (model space)
+    float u0, v0;        // 8B:  diffuse UV
+    float u1, v1;        // 8B:  lightmap UV
+};
+static_assert(sizeof(OdysseyVertex) == 40, "OdysseyVertex must be tightly packed to 40 bytes");
+
+struct ParsedSubmesh {
+    std::string nodeName;
+    std::string diffuseTex;
+    std::string lightmapTex;
+    Vec3 diffuseColor {1.0f, 1.0f, 1.0f};
+    Vec3 ambientColor {0.25f, 0.25f, 0.25f};
+    bool lightmapped {false};
+    bool render {true};
+    bool hasTransparency {false};
+    uint32_t transparencyHint {0};
+    uint32_t indexOffset {0};
+    uint32_t indexCount {0};
+};
+
+struct ParsedModel {
+    std::string name;
+    std::string superModelName;
+    uint8_t classification {0};
+    bool isTSL {false};
+    bool affectedByFog {false};
+    Vec3 bbMin {0.0f, 0.0f, 0.0f};
+    Vec3 bbMax {0.0f, 0.0f, 0.0f};
+    float radius {1.0f};
+    uint32_t totalNodes {0};
+
+    std::vector<OdysseyVertex> vertices;
+    std::vector<uint16_t> indices;
+    std::vector<ParsedSubmesh> submeshes;
+};
+
+// Parses binary KotOR 1 & KotOR 2 (TSL) PC/Xbox .mdl + .mdx pairs
+class MdlMdxReader {
+public:
+    static bool load(const std::vector<uint8_t>& mdlBytes,
+                     const std::vector<uint8_t>& mdxBytes,
+                     ParsedModel& outModel,
+                     std::string* err = nullptr);
+};
+
+struct LayoutRoom {
+    std::string modelName; // lowercase resRef
+    Vec3 position;
+};
+
+struct RoomLayout {
+    std::vector<LayoutRoom> rooms;
+};
+
+// Parses ASCII .lyt module room placement files
+class LytReader {
+public:
+    static bool load(const std::string& text, RoomLayout& outLayout, std::string* err = nullptr);
+    static bool loadBytes(const std::vector<uint8_t>& bytes, RoomLayout& outLayout, std::string* err = nullptr);
+};
+
+} // namespace odyssey

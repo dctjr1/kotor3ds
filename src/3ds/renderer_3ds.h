@@ -69,6 +69,9 @@ private:
         C3D_Tex tex {};
         bool initialized {false};
         bool inVram {false};
+        bool hasAlpha {false};
+        bool isAdditive {false};
+        uint8_t mipLevels {1};
         size_t byteSize {0};
     };
 

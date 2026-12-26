@@ -47,6 +47,7 @@ void printUsage(const char* prog) {
 bool cookSingleTextureIfNeeded(const ResourceManager& resMgr,
                                const std::string& texName,
                                uint16_t maxDim,
+                               bool isLightmap,
                                const std::string& outDir,
                                std::unordered_set<std::string>& cookedSet,
                                size_t& totalVramBytes) {
@@ -70,7 +71,9 @@ bool cookSingleTextureIfNeeded(const ResourceManager& resMgr,
         return false;
     }
 
-    CookedTexture cooked = CookedIO::cookImage(decoded, maxDim);
+    // Generate full trilinear mipmaps for diffuse textures, but keep lightmap atlases single-level
+    // so adjacent packed polygon islands never bleed across mip levels.
+    CookedTexture cooked = CookedIO::cookImage(decoded, maxDim, /*generateMipmaps=*/!isLightmap);
     std::string outPath = outDir + "/" + lower + ".k3dt";
     if (!CookedIO::saveK3DT(outPath, cooked, &err)) {
         std::fprintf(stderr, "  [err] %s\n", err.c_str());
@@ -117,9 +120,9 @@ bool cookSingleModel(const ResourceManager& resMgr,
                 parsed.submeshes.size());
 
     for (const auto& sub : parsed.submeshes) {
-        cookSingleTextureIfNeeded(resMgr, sub.diffuseTex, maxTexDim, outDir, cookedTextures, totalVramBytes);
+        cookSingleTextureIfNeeded(resMgr, sub.diffuseTex, maxTexDim, /*isLightmap=*/false, outDir, cookedTextures, totalVramBytes);
         if (sub.lightmapped) {
-            cookSingleTextureIfNeeded(resMgr, sub.lightmapTex, maxLmDim, outDir, cookedTextures, totalVramBytes);
+            cookSingleTextureIfNeeded(resMgr, sub.lightmapTex, maxLmDim, /*isLightmap=*/true, outDir, cookedTextures, totalVramBytes);
         }
     }
     return true;
@@ -176,9 +179,9 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Default N3DS 6MB VRAM-tuned dimensions: 128x128 diffuse (32KB RGB565), 64x64 lightmap (8KB RGB565)
-    uint16_t maxTexDim = 128;
-    uint16_t maxLmDim  = 64;
+    // Default N3DS 6MB VRAM-tuned dimensions: 256x256 diffuse (with hardware trilinear mipmaps) & 128x128 lightmap
+    uint16_t maxTexDim = 256;
+    uint16_t maxLmDim  = 128;
     for (int i = 5; i + 1 < argc; ++i) {
         if (std::strcmp(argv[i], "--max-tex") == 0) {
             maxTexDim = static_cast<uint16_t>(std::atoi(argv[++i]));

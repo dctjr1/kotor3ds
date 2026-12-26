@@ -77,7 +77,7 @@ void appendQuad(CookedModel& mdl,
 
 } // namespace
 
-CookedTexture CookedIO::cookImage(const DecodedImage& src, uint16_t maxDim) {
+CookedTexture CookedIO::cookImage(const DecodedImage& src, uint16_t maxDim, bool generateMipmaps) {
     DecodedImage pot = TpcReader::resizeForPica(src, maxDim);
     PicaTexFormat fmt = TpcReader::chooseBest16BitFormat(pot);
 
@@ -86,7 +86,20 @@ CookedTexture CookedIO::cookImage(const DecodedImage& src, uint16_t maxDim) {
     out.height = pot.height;
     out.format = fmt;
     out.hasAlpha = pot.hasAlpha;
+    out.isAdditive = pot.isAdditive;
+    out.mipLevels = 1;
     out.swizzledData = TpcReader::swizzlePica200(pot, fmt);
+
+    if (generateMipmaps) {
+        DecodedImage cur = pot;
+        // PICA200 hardware mipmaps require every level to remain >= 8x8 (8x8 Morton tile size)
+        while (cur.width >= 16 && cur.height >= 16 && out.mipLevels < 16) {
+            cur = TpcReader::downsample2x(cur);
+            std::vector<uint8_t> mipBytes = TpcReader::swizzlePica200(cur, fmt);
+            out.swizzledData.insert(out.swizzledData.end(), mipBytes.begin(), mipBytes.end());
+            ++out.mipLevels;
+        }
+    }
     return out;
 }
 
@@ -94,9 +107,13 @@ bool CookedIO::serializeK3DT(const CookedTexture& tex, std::vector<uint8_t>& out
     outBytes.clear();
     outBytes.reserve(16 + tex.swizzledData.size());
     writeFixedStr(outBytes, "K3DT", 4);
-    writeU16LE(outBytes, 1); // version 1
+    writeU16LE(outBytes, 2); // version 2: packs alpha, additive, and mip count into flags
     writeU8(outBytes, static_cast<uint8_t>(tex.format));
-    writeU8(outBytes, tex.hasAlpha ? 1u : 0u);
+    uint8_t extraMips = (tex.mipLevels > 1) ? static_cast<uint8_t>(tex.mipLevels - 1) : 0u;
+    uint8_t flags = (tex.hasAlpha ? 0x01u : 0u) |
+                    (tex.isAdditive ? 0x02u : 0u) |
+                    static_cast<uint8_t>(extraMips << 2);
+    writeU8(outBytes, flags);
     writeU16LE(outBytes, tex.width);
     writeU16LE(outBytes, tex.height);
     writeU32LE(outBytes, static_cast<uint32_t>(tex.swizzledData.size()));
@@ -114,11 +131,11 @@ bool CookedIO::deserializeK3DT(const std::vector<uint8_t>& bytes, CookedTexture&
     std::string magic = r.readFixedString(4, &ok);
     uint16_t ver      = r.readUint16LE(&ok);
     uint8_t fmt       = r.readUint8(&ok);
-    uint8_t alphaFlag = r.readUint8(&ok);
+    uint8_t flags     = r.readUint8(&ok);
     uint16_t w        = r.readUint16LE(&ok);
     uint16_t h        = r.readUint16LE(&ok);
     uint32_t dataSize = r.readUint32LE(&ok);
-    if (!ok || magic != "K3DT" || ver != 1 || !r.canRead(dataSize)) {
+    if (!ok || magic != "K3DT" || (ver != 1 && ver != 2) || !r.canRead(dataSize)) {
         if (err) *err = "Invalid or truncated K3DT header";
         return false;
     }
@@ -126,7 +143,15 @@ bool CookedIO::deserializeK3DT(const std::vector<uint8_t>& bytes, CookedTexture&
     outTex.width = w;
     outTex.height = h;
     outTex.format = static_cast<PicaTexFormat>(fmt);
-    outTex.hasAlpha = (alphaFlag != 0);
+    if (ver == 1) {
+        outTex.hasAlpha = (flags != 0);
+        outTex.isAdditive = false;
+        outTex.mipLevels = 1;
+    } else {
+        outTex.hasAlpha = (flags & 0x01u) != 0;
+        outTex.isAdditive = (flags & 0x02u) != 0;
+        outTex.mipLevels = static_cast<uint8_t>(1u + (flags >> 2));
+    }
     outTex.swizzledData = r.readBytes(dataSize, &ok);
     return ok;
 }
@@ -394,7 +419,7 @@ bool CookedIO::generateCleanRoomDemo(const std::string& outDir, std::string* err
             p[3] = 255;
         }
     }
-    if (!saveK3DT(outDir + "/rep_lm01.k3dt", cookImage(lmImg, 64), err)) return false;
+    if (!saveK3DT(outDir + "/rep_lm01.k3dt", cookImage(lmImg, 64, false), err)) return false;
 
     // 4. Procedural astromech utility droid texture (64x64 blue/silver chassis)
     DecodedImage droidImg;

@@ -155,33 +155,70 @@ bool OdysseyRenderer3DS::isRoomVisible(size_t instIdx) const {
 }
 
 bool OdysseyRenderer3DS::uploadCookedTexture(const std::string& key, const CookedTexture& cooked) {
-    if (cooked.swizzledData.empty()) return false;
+    if (cooked.swizzledData.empty() || cooked.width < 8 || cooked.height < 8) return false;
 
     void* staging = linearAlloc(cooked.swizzledData.size());
     if (!staging) return false;
     std::memcpy(staging, cooked.swizzledData.data(), cooked.swizzledData.size());
     GSPGPU_FlushDataCache(staging, cooked.swizzledData.size());
 
+    int hwMaxLvl = C3D_TexCalcMaxLevel(cooked.width, cooked.height);
+    if (hwMaxLvl < 0) hwMaxLvl = 0;
+    int reqMaxLvl = (cooked.mipLevels > 1) ? static_cast<int>(cooked.mipLevels - 1) : 0;
+    u8 maxLvl = static_cast<u8>(reqMaxLvl < hwMaxLvl ? reqMaxLvl : hwMaxLvl);
+
     GPU_TEXCOLOR gpuFmt = static_cast<GPU_TEXCOLOR>(cooked.format);
     GpuTexture gtex{};
-    if (C3D_TexInitVRAM(&gtex.tex, cooked.width, cooked.height, gpuFmt)) {
+
+    C3D_TexInitParams params{};
+    params.width = cooked.width;
+    params.height = cooked.height;
+    params.maxLevel = maxLvl;
+    params.format = gpuFmt;
+    params.type = GPU_TEX_2D;
+    params.onVram = true;
+
+    if (C3D_TexInitWithParams(&gtex.tex, nullptr, params)) {
         gtex.inVram = true;
-        _stats.vramBytesUsed += cooked.swizzledData.size();
-    } else if (C3D_TexInit(&gtex.tex, cooked.width, cooked.height, gpuFmt)) {
-        gtex.inVram = false;
-        _stats.fcramTexBytesUsed += cooked.swizzledData.size();
     } else {
-        linearFree(staging);
-        return false;
+        params.onVram = false;
+        if (!C3D_TexInitWithParams(&gtex.tex, nullptr, params)) {
+            linearFree(staging);
+            return false;
+        }
+        gtex.inVram = false;
     }
 
-    C3D_TexUpload(&gtex.tex, staging);
+    size_t totalGpuBytes = C3D_TexCalcTotalSize(gtex.tex.size, maxLvl);
+    if (gtex.inVram) {
+        _stats.vramBytesUsed += totalGpuBytes;
+    } else {
+        _stats.fcramTexBytesUsed += totalGpuBytes;
+    }
+
+    size_t offset = 0;
+    const uint8_t* stagingBytes = static_cast<const uint8_t*>(staging);
+    for (int lvl = 0; lvl <= static_cast<int>(maxLvl); ++lvl) {
+        u32 lvlBytes = C3D_TexCalcLevelSize(gtex.tex.size, lvl);
+        if (offset + lvlBytes > cooked.swizzledData.size()) {
+            break;
+        }
+        C3D_TexLoadImage(&gtex.tex, stagingBytes + offset, GPU_TEXFACE_2D, lvl);
+        offset += lvlBytes;
+    }
+
     C3D_TexSetFilter(&gtex.tex, GPU_LINEAR, GPU_LINEAR);
+    if (maxLvl > 0) {
+        C3D_TexSetFilterMipmap(&gtex.tex, GPU_LINEAR);
+    }
     C3D_TexSetWrap(&gtex.tex, GPU_REPEAT, GPU_REPEAT);
     linearFree(staging);
 
     gtex.initialized = true;
-    gtex.byteSize = cooked.swizzledData.size();
+    gtex.hasAlpha = cooked.hasAlpha;
+    gtex.isAdditive = cooked.isAdditive;
+    gtex.mipLevels = static_cast<uint8_t>(maxLvl + 1);
+    gtex.byteSize = totalGpuBytes;
     _textures[key] = gtex;
     _stats.loadedTextures = _textures.size();
     return true;
@@ -341,7 +378,7 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
 
     C3D_BindProgram(&_program);
     C3D_CullFace(_backfaceCull ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
-    C3D_AlphaTest(true, GPU_GREATER, 0x10);
+    C3D_FragOpMode(GPU_FRAGOPMODE_GL);
 
     C3D_Mtx proj;
     if (std::fabs(iod) > 1e-4f) {
@@ -377,68 +414,118 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
     C3D_TexEnvFunc(env0, C3D_Both, GPU_MODULATE);
 
     size_t visCount = 0;
-    for (size_t idx = 0; idx < _instances.size(); ++idx) {
-        if (!isRoomVisible(idx)) {
-            continue;
+
+    // Pass 0: Opaque room & prop geometry (depth write ON, alpha test & blending OFF)
+    // Pass 1: Transparent grates/glass & additive window sunbeams (depth write OFF, hardware blending ON)
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass == 0) {
+            C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+            C3D_AlphaTest(false, GPU_GREATER, 0);
+            C3D_ColorLogicOp(GPU_LOGICOP_COPY);
+        } else {
+            C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
         }
-        ++visCount;
-        const auto& inst = _instances[idx];
 
-        C3D_Mtx modelMtx;
-        Mtx_Identity(&modelMtx);
-        Mtx_Translate(&modelMtx, inst.worldOffset.x, inst.worldOffset.y, inst.worldOffset.z, true);
-        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocModel, &modelMtx);
-
-        C3D_BufInfo* bufInfo = C3D_GetBufInfo();
-        BufInfo_Init(bufInfo);
-        BufInfo_Add(bufInfo, inst.vboLinear, sizeof(OdysseyVertex), 4, 0x3210);
-
-        for (const auto& sub : inst.submeshes) {
-            C3D_Tex* diffTex = &_whiteTex.tex;
-            auto dit = _textures.find(sub.diffuseKey);
-            if (dit != _textures.end() && dit->second.initialized) {
-                diffTex = &dit->second.tex;
+        for (size_t idx = 0; idx < _instances.size(); ++idx) {
+            if (!isRoomVisible(idx)) {
+                continue;
             }
-            C3D_TexBind(0, diffTex);
+            if (pass == 0) {
+                ++visCount;
+            }
+            const auto& inst = _instances[idx];
+            bool roomBound = false;
 
-            bool hasLm = false;
-            if (_useLightmaps && sub.lightmapped && !sub.lightmapKey.empty()) {
-                auto lmit = _textures.find(sub.lightmapKey);
-                if (lmit != _textures.end() && lmit->second.initialized) {
-                    C3D_TexBind(1, &lmit->second.tex);
-                    hasLm = true;
+            for (const auto& sub : inst.submeshes) {
+                const GpuTexture* diffGpu = &_whiteTex;
+                auto dit = _textures.find(sub.diffuseKey);
+                if (dit != _textures.end() && dit->second.initialized) {
+                    diffGpu = &dit->second;
                 }
+
+                bool isTransparentSub = diffGpu->isAdditive || sub.hasTransparency || diffGpu->hasAlpha;
+                if ((pass == 0 && isTransparentSub) || (pass == 1 && !isTransparentSub)) {
+                    continue;
+                }
+
+                if (!roomBound) {
+                    C3D_Mtx modelMtx;
+                    Mtx_Identity(&modelMtx);
+                    Mtx_Translate(&modelMtx, inst.worldOffset.x, inst.worldOffset.y, inst.worldOffset.z, true);
+                    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocModel, &modelMtx);
+
+                    C3D_BufInfo* bufInfo = C3D_GetBufInfo();
+                    BufInfo_Init(bufInfo);
+                    BufInfo_Add(bufInfo, inst.vboLinear, sizeof(OdysseyVertex), 4, 0x3210);
+                    roomBound = true;
+                }
+
+                if (pass == 1) {
+                    if (diffGpu->isAdditive) {
+                        C3D_AlphaTest(false, GPU_GREATER, 0);
+                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                                       GPU_ONE, GPU_ONE,
+                                       GPU_ONE, GPU_ONE);
+                    } else {
+                        C3D_AlphaTest(true, GPU_GREATER, 0x08);
+                        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+                    }
+                }
+
+                C3D_TexBind(0, const_cast<C3D_Tex*>(&diffGpu->tex));
+
+                bool hasLm = false;
+                if (_useLightmaps && sub.lightmapped && !sub.lightmapKey.empty()) {
+                    auto lmit = _textures.find(sub.lightmapKey);
+                    if (lmit != _textures.end() && lmit->second.initialized) {
+                        C3D_TexBind(1, &lmit->second.tex);
+                        hasLm = true;
+                    }
+                }
+
+                C3D_TexEnv* env1 = C3D_GetTexEnv(1);
+                C3D_TexEnvInit(env1);
+                if (hasLm) {
+                    C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
+                    C3D_TexEnvFunc(env1, C3D_Both, GPU_MODULATE);
+                    // Odyssey lightmaps contain complete baked direct + ambient illumination;
+                    // keep vertex color neutral (1,1,1,1) so walls are never darkened by fake sun direction.
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 1.0f, 1.0f, 1.0f, 1.0f);
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.0f, 0.0f, 0.0f, 0.0f);
+                } else if (diffGpu->isAdditive) {
+                    // Emissive sunbeams / holograms render unlit at full authored intensity
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 1.0f, 1.0f, 1.0f, 1.0f);
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.0f, 0.0f, 0.0f, 0.0f);
+                } else {
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb,
+                                  0.38f + 0.25f * sub.ambientColor.x,
+                                  0.38f + 0.25f * sub.ambientColor.y,
+                                  0.38f + 0.25f * sub.ambientColor.z,
+                                  1.0f);
+                    C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif,
+                                  0.65f * sub.diffuseColor.x,
+                                  0.65f * sub.diffuseColor.y,
+                                  0.65f * sub.diffuseColor.z,
+                                  0.0f);
+                }
+
+                C3D_DrawElements(GPU_TRIANGLES,
+                                 static_cast<int>(sub.indexCount),
+                                 C3D_UNSIGNED_SHORT,
+                                 inst.iboLinear + sub.indexOffset);
+
+                ++_stats.drawCalls;
+                _stats.trianglesDrawn += sub.indexCount / 3;
             }
-
-            C3D_TexEnv* env1 = C3D_GetTexEnv(1);
-            C3D_TexEnvInit(env1);
-            if (hasLm) {
-                C3D_TexEnvSrc(env1, C3D_Both, GPU_PREVIOUS, GPU_TEXTURE1, GPU_PRIMARY_COLOR);
-                C3D_TexEnvFunc(env1, C3D_Both, GPU_MODULATE);
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.88f, 0.88f, 0.88f, 1.0f);
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.22f, 0.22f, 0.22f, 0.0f);
-            } else {
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb,
-                              0.38f + 0.25f * sub.ambientColor.x,
-                              0.38f + 0.25f * sub.ambientColor.y,
-                              0.38f + 0.25f * sub.ambientColor.z,
-                              1.0f);
-                C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif,
-                              0.65f * sub.diffuseColor.x,
-                              0.65f * sub.diffuseColor.y,
-                              0.65f * sub.diffuseColor.z,
-                              0.0f);
-            }
-
-            C3D_DrawElements(GPU_TRIANGLES,
-                             static_cast<int>(sub.indexCount),
-                             C3D_UNSIGNED_SHORT,
-                             inst.iboLinear + sub.indexOffset);
-
-            ++_stats.drawCalls;
-            _stats.trianglesDrawn += sub.indexCount / 3;
         }
     }
+
+    // Restore default opaque state for next eye/frame
+    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
+    C3D_AlphaTest(false, GPU_GREATER, 0);
+    C3D_ColorLogicOp(GPU_LOGICOP_COPY);
     _stats.visibleRooms = visCount;
 }
 

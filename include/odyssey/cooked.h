@@ -10,21 +10,22 @@
 
 namespace odyssey {
 
-// K3DT v1: Pre-downscaled, 8x8 Morton-swizzled PICA200 texture
+// K3DT: Pre-downscaled, 8x8 Morton-swizzled PICA200 texture (with optional hardware mipmap chain)
 struct CookedTexture {
     uint16_t width {0};
     uint16_t height {0};
     PicaTexFormat format {PicaTexFormat::RGB565};
     bool hasAlpha {false};
+    bool isAdditive {false};
+    uint8_t mipLevels {1}; // 1 = base image only (lightmaps), >1 = full pyramid down to 8x8 (diffuse)
     std::vector<uint8_t> swizzledData;
 };
 
-// K3DM v1: Pre-transformed, cache-friendly PICA200 model
 using CookedModel = ParsedModel;
 
 class CookedIO {
 public:
-    static CookedTexture cookImage(const DecodedImage& src, uint16_t maxDim = 256);
+    static CookedTexture cookImage(const DecodedImage& src, uint16_t maxDim = 256, bool generateMipmaps = true);
 
     static bool saveK3DT(const std::string& path, const CookedTexture& tex, std::string* err = nullptr);
     static bool loadK3DT(const std::string& path, CookedTexture& outTex, std::string* err = nullptr);
@@ -37,9 +38,6 @@ public:
     static bool deserializeK3DM(const std::vector<uint8_t>& bytes, CookedModel& outMdl, std::string* err = nullptr);
 
     static bool saveManifestLyt(const std::string& path, const RoomLayout& layout, std::string* err = nullptr);
-
-    // Generates a clean-room Star Wars cruiser corridor ("demo_spire") with diffuse + lightmap K3DTs,
-    // two connected K3DM room segments + astro-droid centerpiece, and a manifest.lyt for out-of-the-box 3DS testing
     static bool generateCleanRoomDemo(const std::string& outDir, std::string* err = nullptr);
 };
 

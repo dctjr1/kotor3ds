@@ -2,6 +2,7 @@
 #include "odyssey/binary_reader.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 namespace odyssey {
@@ -26,10 +27,8 @@ inline void unpack565(uint16_t c, uint8_t& r, uint8_t& g, uint8_t& b) {
 
 size_t computeTpcMipSize(int w, int h, bool compressed, TpcEncoding enc) {
     if (compressed) {
-        int bw = (w + 3) / 4;
-        int bh = (h + 3) / 4;
-        if (bw < 1) bw = 1;
-        if (bh < 1) bh = 1;
+        int bw = std::max(1, (w + 3) / 4);
+        int bh = std::max(1, (h + 3) / 4);
         if (enc == TpcEncoding::RGB) {
             return static_cast<size_t>(bw) * static_cast<size_t>(bh) * 8;
         }
@@ -54,7 +53,6 @@ uint16_t clampPowerOfTwo(uint16_t v, uint16_t maxDim) {
     uint16_t pot = 8;
     while (pot < clamped && pot < maxDim) {
         if (static_cast<uint32_t>(pot) * 2 > clamped) {
-            // Pick nearest power of two without exceeding maxDim
             uint16_t nextPot = static_cast<uint16_t>(pot * 2);
             if (nextPot <= maxDim && (clamped - pot) > (nextPot - clamped)) {
                 pot = nextPot;
@@ -64,6 +62,29 @@ uint16_t clampPowerOfTwo(uint16_t v, uint16_t maxDim) {
         pot = static_cast<uint16_t>(pot * 2);
     }
     return pot;
+}
+
+void classifyTxiMetadata(DecodedImage& img) {
+    std::string lower = toLowerAscii(img.txiText);
+    img.isAdditive = (lower.find("additive") != std::string::npos);
+    bool hasEnvOrBump = (lower.find("envmaptexture") != std::string::npos) ||
+                        (lower.find("bumpmaptexture") != std::string::npos);
+    bool hasExplicitAlphaBlend = (lower.find("punchthrough") != std::string::npos) || img.isAdditive;
+    img.isEnvMapped = hasEnvOrBump && !hasExplicitAlphaBlend;
+
+    if (img.isEnvMapped) {
+        // In Odyssey Engine, DXT5/RGBA textures with envmaptexture store metallic reflectivity
+        // in (1 - alpha), NOT transparency! Bake subtle metallic sheen and force opaque alpha=255.
+        for (size_t i = 0; i + 3 < img.rgba.size(); i += 4) {
+            uint32_t invA = 255u - img.rgba[i + 3];
+            uint32_t lift = invA / 9u; // subtle cool steel highlight lift
+            img.rgba[i + 0] = static_cast<uint8_t>(std::min<uint32_t>(255u, static_cast<uint32_t>(img.rgba[i + 0]) + lift));
+            img.rgba[i + 1] = static_cast<uint8_t>(std::min<uint32_t>(255u, static_cast<uint32_t>(img.rgba[i + 1]) + lift));
+            img.rgba[i + 2] = static_cast<uint8_t>(std::min<uint32_t>(255u, static_cast<uint32_t>(img.rgba[i + 2]) + (lift * 5u) / 4u));
+            img.rgba[i + 3] = 255u;
+        }
+        img.hasAlpha = false;
+    }
 }
 
 } // namespace
@@ -202,7 +223,7 @@ bool TpcReader::decodeTpc(const std::vector<uint8_t>& bytes, DecodedImage& out, 
     BinaryReader r(bytes);
     bool ok = false;
     uint32_t dataSize = r.readUint32LE(&ok);
-    r.skip(4); // float alphaTest / unknown
+    r.skip(4);
     uint16_t width  = r.readUint16LE(&ok);
     uint16_t height = r.readUint16LE(&ok);
     uint8_t encByte = r.readUint8(&ok);
@@ -235,7 +256,6 @@ bool TpcReader::decodeTpc(const std::vector<uint8_t>& bytes, DecodedImage& out, 
 
     std::vector<uint8_t> face0 = r.readBytes(topMipBytes, &ok);
 
-    // Advance past remaining mipmaps & cubemap faces to extract embedded TXI metadata
     for (int j = 1; j < numMips; ++j) {
         int mw = std::max(1, faceW >> j);
         int mh = std::max(1, faceH >> j);
@@ -254,6 +274,8 @@ bool TpcReader::decodeTpc(const std::vector<uint8_t>& bytes, DecodedImage& out, 
     out.width = faceW;
     out.height = faceH;
     out.isCubemap = cubemap;
+    out.isAdditive = false;
+    out.isEnvMapped = false;
     out.rgba.assign(static_cast<size_t>(faceW) * faceH * 4, 255);
 
     if (compressed) {
@@ -313,6 +335,7 @@ bool TpcReader::decodeTpc(const std::vector<uint8_t>& bytes, DecodedImage& out, 
         out.txiText.assign(reinterpret_cast<const char*>(txiBytes.data()), actual);
     }
 
+    classifyTxiMetadata(out);
     return true;
 }
 
@@ -325,8 +348,8 @@ bool TpcReader::decodeTga(const std::vector<uint8_t>& bytes, DecodedImage& out, 
     uint8_t idLen     = r.readUint8();
     uint8_t cmapType  = r.readUint8();
     uint8_t imgType   = r.readUint8();
-    r.skip(5); // colormap spec
-    r.skip(4); // x/y origin
+    r.skip(5);
+    r.skip(4);
     uint16_t width    = r.readUint16LE();
     uint16_t height   = r.readUint16LE();
     uint8_t bpp       = r.readUint8();
@@ -402,11 +425,12 @@ bool TpcReader::decodeTga(const std::vector<uint8_t>& bytes, DecodedImage& out, 
         }
     }
 
-    // Flip vertically if top-origin bit (0x20) is set so all DecodedImages use bottom-up OpenGL/PICA200 row order
     const bool topOrigin = (desc & 0x20u) != 0;
     out.width = width;
     out.height = height;
     out.isCubemap = false;
+    out.isAdditive = false;
+    out.isEnvMapped = false;
     out.txiText.clear();
 
     if (topOrigin) {
@@ -431,6 +455,37 @@ bool TpcReader::decodeTga(const std::vector<uint8_t>& bytes, DecodedImage& out, 
     return true;
 }
 
+DecodedImage TpcReader::downsample2x(const DecodedImage& src) {
+    uint16_t dstW = std::max<uint16_t>(1, src.width / 2);
+    uint16_t dstH = std::max<uint16_t>(1, src.height / 2);
+    DecodedImage dst;
+    dst.width = dstW;
+    dst.height = dstH;
+    dst.hasAlpha = src.hasAlpha;
+    dst.isAdditive = src.isAdditive;
+    dst.isEnvMapped = src.isEnvMapped;
+    dst.txiText = src.txiText;
+    dst.rgba.resize(static_cast<size_t>(dstW) * dstH * 4);
+
+    for (uint16_t y = 0; y < dstH; ++y) {
+        int y0 = std::min<int>(src.height - 1, y * 2);
+        int y1 = std::min<int>(src.height - 1, y * 2 + 1);
+        for (uint16_t x = 0; x < dstW; ++x) {
+            int x0 = std::min<int>(src.width - 1, x * 2);
+            int x1 = std::min<int>(src.width - 1, x * 2 + 1);
+            const uint8_t* p00 = &src.rgba[(static_cast<size_t>(y0) * src.width + x0) * 4];
+            const uint8_t* p10 = &src.rgba[(static_cast<size_t>(y0) * src.width + x1) * 4];
+            const uint8_t* p01 = &src.rgba[(static_cast<size_t>(y1) * src.width + x0) * 4];
+            const uint8_t* p11 = &src.rgba[(static_cast<size_t>(y1) * src.width + x1) * 4];
+            uint8_t* outPx = &dst.rgba[(static_cast<size_t>(y) * dstW + x) * 4];
+            for (int c = 0; c < 4; ++c) {
+                outPx[c] = static_cast<uint8_t>((p00[c] + p10[c] + p01[c] + p11[c] + 2) >> 2);
+            }
+        }
+    }
+    return dst;
+}
+
 DecodedImage TpcReader::resizeForPica(const DecodedImage& src, uint16_t maxDim) {
     uint16_t dstW = clampPowerOfTwo(src.width, maxDim);
     uint16_t dstH = clampPowerOfTwo(src.height, maxDim);
@@ -439,56 +494,57 @@ DecodedImage TpcReader::resizeForPica(const DecodedImage& src, uint16_t maxDim) 
         return src;
     }
 
+    // Use exact iterative 2x2 box-filter steps when power-of-two halving (prevents sampling aliasing!)
+    DecodedImage cur = src;
+    while (cur.width >= dstW * 2 && cur.height >= dstH * 2) {
+        cur = downsample2x(cur);
+    }
+    if (cur.width == dstW && cur.height == dstH) {
+        return cur;
+    }
+
     DecodedImage dst;
     dst.width = dstW;
     dst.height = dstH;
-    dst.hasAlpha = src.hasAlpha;
-    dst.isCubemap = false;
-    dst.txiText = src.txiText;
+    dst.hasAlpha = cur.hasAlpha;
+    dst.isAdditive = cur.isAdditive;
+    dst.isEnvMapped = cur.isEnvMapped;
+    dst.txiText = cur.txiText;
     dst.rgba.resize(static_cast<size_t>(dstW) * dstH * 4);
 
-    // Area-averaging box filter when downscaling, bilinear when upscaling
+    // Bilinear resampling for any remaining non-2x adjustment
     for (uint16_t y = 0; y < dstH; ++y) {
-        float sy0 = (static_cast<float>(y) * src.height) / dstH;
-        float sy1 = (static_cast<float>(y + 1) * src.height) / dstH;
-        int iy0 = std::max(0, static_cast<int>(sy0));
-        int iy1 = std::min(static_cast<int>(src.height) - 1, static_cast<int>(sy1));
-        if (iy1 < iy0) iy1 = iy0;
+        float fy = ((y + 0.5f) * cur.height) / dstH - 0.5f;
+        int y0 = std::max(0, std::min<int>(cur.height - 1, static_cast<int>(std::floor(fy))));
+        int y1 = std::min<int>(cur.height - 1, y0 + 1);
+        float ty = std::max(0.0f, std::min(1.0f, fy - y0));
 
         for (uint16_t x = 0; x < dstW; ++x) {
-            float sx0 = (static_cast<float>(x) * src.width) / dstW;
-            float sx1 = (static_cast<float>(x + 1) * src.width) / dstW;
-            int ix0 = std::max(0, static_cast<int>(sx0));
-            int ix1 = std::min(static_cast<int>(src.width) - 1, static_cast<int>(sx1));
-            if (ix1 < ix0) ix1 = ix0;
+            float fx = ((x + 0.5f) * cur.width) / dstW - 0.5f;
+            int x0 = std::max(0, std::min<int>(cur.width - 1, static_cast<int>(std::floor(fx))));
+            int x1 = std::min<int>(cur.width - 1, x0 + 1);
+            float tx = std::max(0.0f, std::min(1.0f, fx - x0));
 
-            uint32_t accR = 0, accG = 0, accB = 0, accA = 0, samples = 0;
-            for (int sy = iy0; sy <= iy1; ++sy) {
-                for (int sx = ix0; sx <= ix1; ++sx) {
-                    const uint8_t* p = &src.rgba[(static_cast<size_t>(sy) * src.width + sx) * 4];
-                    accR += p[0];
-                    accG += p[1];
-                    accB += p[2];
-                    accA += p[3];
-                    ++samples;
-                }
-            }
+            const uint8_t* p00 = &cur.rgba[(static_cast<size_t>(y0) * cur.width + x0) * 4];
+            const uint8_t* p10 = &cur.rgba[(static_cast<size_t>(y0) * cur.width + x1) * 4];
+            const uint8_t* p01 = &cur.rgba[(static_cast<size_t>(y1) * cur.width + x0) * 4];
+            const uint8_t* p11 = &cur.rgba[(static_cast<size_t>(y1) * cur.width + x1) * 4];
+
             uint8_t* outPx = &dst.rgba[(static_cast<size_t>(y) * dstW + x) * 4];
-            outPx[0] = static_cast<uint8_t>((accR + samples / 2) / samples);
-            outPx[1] = static_cast<uint8_t>((accG + samples / 2) / samples);
-            outPx[2] = static_cast<uint8_t>((accB + samples / 2) / samples);
-            outPx[3] = static_cast<uint8_t>((accA + samples / 2) / samples);
+            for (int c = 0; c < 4; ++c) {
+                float top = p00[c] * (1.0f - tx) + p10[c] * tx;
+                float bot = p01[c] * (1.0f - tx) + p11[c] * tx;
+                outPx[c] = static_cast<uint8_t>(std::min(255.0f, std::max(0.0f, top * (1.0f - ty) + bot * ty + 0.5f)));
+            }
         }
     }
-
     return dst;
 }
 
 PicaTexFormat TpcReader::chooseBest16BitFormat(const DecodedImage& img) {
-    if (!img.hasAlpha) {
+    if (!img.hasAlpha || img.isEnvMapped) {
         return PicaTexFormat::RGB565;
     }
-    // Check whether alpha is mostly binary cutout or smooth gradient
     size_t midAlphaCount = 0;
     for (size_t i = 3; i < img.rgba.size(); i += 4) {
         uint8_t a = img.rgba[i];
@@ -517,18 +573,20 @@ std::vector<uint8_t> TpcReader::swizzlePica200(const DecodedImage& potImg, PicaT
     const size_t bpp = (fmt == PicaTexFormat::RGBA8) ? 4 : 2;
     std::vector<uint8_t> out(static_cast<size_t>(w) * h * bpp, 0);
 
+    // PICA200 VRAM row y=0 corresponds to OpenGL V=1.0 (top row srcY = h - 1),
+    // while y=h-1 corresponds to OpenGL V=0.0 (bottom row srcY = 0).
     for (uint32_t y = 0; y < h; ++y) {
+        const uint32_t srcY = (h - 1u) - y;
         const uint32_t ty = y / 8;
         const uint32_t ly = y & 7u;
         for (uint32_t x = 0; x < w; ++x) {
             const uint32_t tx = x / 8;
             const uint32_t lx = x & 7u;
             const uint32_t dstIdx = (ty * tilesX + tx) * 64u + mortonIndex8x8(lx, ly);
-            const uint8_t* src = &potImg.rgba[(static_cast<size_t>(y) * w + x) * 4];
+            const uint8_t* src = &potImg.rgba[(static_cast<size_t>(srcY) * w + x) * 4];
             uint8_t r = src[0], g = src[1], b = src[2], a = src[3];
 
             if (fmt == PicaTexFormat::RGBA8) {
-                // PICA200 GPU_RGBA8 stores [A, B, G, R] bytes in little-endian memory
                 uint8_t* d = &out[static_cast<size_t>(dstIdx) * 4];
                 d[0] = a;
                 d[1] = b;
@@ -541,7 +599,6 @@ std::vector<uint8_t> TpcReader::swizzlePica200(const DecodedImage& potImg, PicaT
                 } else if (fmt == PicaTexFormat::RGBA5551) {
                     packed = static_cast<uint16_t>(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (a >= 128 ? 1 : 0));
                 } else {
-                    // RGBA4
                     packed = static_cast<uint16_t>(((r >> 4) << 12) | ((g >> 4) << 8) | ((b >> 4) << 4) | (a >> 4));
                 }
                 uint8_t* d = &out[static_cast<size_t>(dstIdx) * 2];
@@ -562,9 +619,10 @@ DecodedImage TpcReader::unswizzlePica200(uint16_t width, uint16_t height, PicaTe
 
     const uint32_t tilesX = width / 8;
     for (uint32_t y = 0; y < height; ++y) {
+        const uint32_t dstY = (height - 1u) - y;
         for (uint32_t x = 0; x < width; ++x) {
             uint32_t srcIdx = ((y / 8) * tilesX + (x / 8)) * 64u + mortonIndex8x8(x & 7u, y & 7u);
-            uint8_t* dst = &out.rgba[(static_cast<size_t>(y) * width + x) * 4];
+            uint8_t* dst = &out.rgba[(static_cast<size_t>(dstY) * width + x) * 4];
             if (fmt == PicaTexFormat::RGBA8) {
                 const uint8_t* s = &swizzled[static_cast<size_t>(srcIdx) * 4];
                 dst[0] = s[3];

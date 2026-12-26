@@ -204,7 +204,14 @@ void testTpcDxtAndPicaSwizzle() {
 
     CookedTexture cooked = CookedIO::cookImage(img, 256);
     TEST_REQUIRE(cooked.format == PicaTexFormat::RGB565);
+    TEST_REQUIRE(cooked.mipLevels == 1);
     TEST_REQUIRE(cooked.swizzledData.size() == 8 * 8 * 2);
+
+    // Verify PICA200 hardware vertical Y-flip: OpenGL bottom row (y=0, red) must map to PICA200 row H-1 (y=7)
+    // In an 8x8 Morton tile, (x=0, y=7) has morton indexinterleave(0,7) = (1<<1)|(1<<3)|(1<<5) = 42 -> byte offset 84
+    uint16_t picaBottomLeft565 = static_cast<uint16_t>(cooked.swizzledData[84]) |
+                                 (static_cast<uint16_t>(cooked.swizzledData[85]) << 8);
+    TEST_REQUIRE(((picaBottomLeft565 >> 11) & 0x1Fu) == 0x1Fu); // pure red in RGB565
 
     std::vector<uint8_t> k3dtBytes;
     CookedIO::serializeK3DT(cooked, k3dtBytes);
@@ -215,7 +222,49 @@ void testTpcDxtAndPicaSwizzle() {
         reloaded.width, reloaded.height, reloaded.format, reloaded.swizzledData);
     TEST_REQUIRE(unswizzled.rgba[0] >= 248 && unswizzled.rgba[1] == 0);
     TEST_REQUIRE(unswizzled.rgba[4 * 4 + 1] >= 252 && unswizzled.rgba[4 * 4 + 0] == 0);
-    std::printf("[PASS] TPC DXT1 decode, TXI extraction, and PICA200 8x8 Morton swizzle round-trip\n");
+
+    // Verify multi-level mipmap generation (32x32 -> levels 32x32, 16x16, 8x8 = 3 mip levels)
+    DecodedImage mipSrc;
+    mipSrc.width = 32;
+    mipSrc.height = 32;
+    mipSrc.rgba.resize(32 * 32 * 4, 200);
+    CookedTexture mipCooked = CookedIO::cookImage(mipSrc, 256, /*generateMipmaps=*/true);
+    TEST_REQUIRE(mipCooked.mipLevels == 3);
+    TEST_REQUIRE(mipCooked.swizzledData.size() == (32 * 32 + 16 * 16 + 8 * 8) * 2);
+
+    std::vector<uint8_t> mipK3dt;
+    CookedIO::serializeK3DT(mipCooked, mipK3dt);
+    CookedTexture mipReloaded;
+    TEST_REQUIRE(CookedIO::deserializeK3DT(mipK3dt, mipReloaded, &err));
+    TEST_REQUIRE(mipReloaded.mipLevels == 3);
+    TEST_REQUIRE(mipReloaded.swizzledData.size() == mipCooked.swizzledData.size());
+
+    // Verify Odyssey TXI envmaptexture metallic sheen mask (DXT5 alpha < 255 must stay opaque RGB565!)
+    std::vector<uint8_t> envTpc(128, 0);
+    envTpc[0] = 16; // 1 DXT5 4x4 block = 16 bytes
+    envTpc[8] = 4;
+    envTpc[10] = 4;
+    envTpc[12] = 4; // RGBA / DXT5
+    envTpc[13] = 1;
+    // Alpha block: alpha0 = 64, alpha1 = 64 (metallic sheen mask), indices = 0
+    envTpc.push_back(64);
+    envTpc.push_back(64);
+    for (int i = 0; i < 6; ++i) envTpc.push_back(0);
+    pushU16(envTpc, 0x07E0u); // green
+    pushU16(envTpc, 0x07E0u);
+    pushU32(envTpc, 0x00000000u);
+    const std::string envTxi = "envmaptexture CM_Endar\n";
+    envTpc.insert(envTpc.end(), envTxi.begin(), envTxi.end());
+
+    DecodedImage envImg;
+    TEST_REQUIRE(TpcReader::decodeTpc(envTpc, envImg, &err));
+    TEST_REQUIRE(envImg.isEnvMapped);
+    TEST_REQUIRE(!envImg.hasAlpha);
+    CookedTexture envCooked = CookedIO::cookImage(envImg, 256, false);
+    TEST_REQUIRE(envCooked.format == PicaTexFormat::RGB565);
+    TEST_REQUIRE(!envCooked.hasAlpha);
+
+    std::printf("[PASS] TPC DXT1/DXT5 decode, TXI envmap classification, PICA200 Y-flip & mipmap K3DT v2 round-trip\n");
 }
 
 void testBinaryKotORMdlMdxParser() {

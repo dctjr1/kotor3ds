@@ -1,4 +1,4 @@
-name: Build N3DS & Publish FBI QR Release
+name: Build N3DS (.cia + .3dsx) & Publish FBI QR Release
 
 on:
   push:
@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional release tag to publish with FBI QR code (e.g. v0.1.0-m1)"
+        description: "Optional release tag to publish with FBI QR code (e.g. v0.2.1)"
         required: false
         default: ""
 
@@ -34,18 +34,50 @@ jobs:
           mkdir -p romfs/demo
           ./build-host/kotor3ds_cook gen-demo romfs/demo
 
-      - name: Cross-Compile New 3DS Homebrew (kotor3ds.3dsx)
+      - name: Cross-Compile New 3DS Homebrew (kotor3ds.elf & kotor3ds.3dsx)
         run: |
           docker run --rm -u "$(id -u):$(id -g)" \
             -v "$PWD:/workspace" -w /workspace \
             devkitpro/devkitarm:latest \
-            bash -c 'cmake -S /workspace -B /workspace/build-3ds -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build /workspace/build-3ds -j$(nproc)'
+            bash -c 'cmake -S /workspace -B /workspace/build-3ds -DCMAKE_TOOLCHAIN_FILE=/opt/devkitpro/cmake/3DS.cmake -DCMAKE_BUILD_TYPE=Release && cmake --build /workspace/build-3ds -j$(nproc) && /opt/devkitpro/devkitARM/bin/arm-none-eabi-strip -o /workspace/build-3ds/kotor3ds_stripped.elf /workspace/build-3ds/kotor3ds.elf'
+
+      - name: Package HOME Menu Installable CIA (kotor3ds.cia)
+        run: |
+          python3 -m pip install --quiet pillow "qrcode[pil]"
+          python3 scripts/make_cia_assets.py build-3ds/cia_assets
+          mkdir -p /tmp/cia-tools
+          curl -sSL -o /tmp/cia-tools/makerom.zip https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.19.0/makerom-v0.19.0-ubuntu_x86_64.zip
+          curl -sSL -o /tmp/cia-tools/bannertool.tar.gz https://github.com/carstene1ns/3ds-bannertool/releases/download/1.2.3/bannertool-1.2.3-linux.tar.gz
+          unzip -oq /tmp/cia-tools/makerom.zip -d /tmp/cia-tools
+          tar -xzf /tmp/cia-tools/bannertool.tar.gz -C /tmp/cia-tools
+          chmod +x /tmp/cia-tools/makerom /tmp/cia-tools/bannertool-1.2.3-linux/bannertool
+          /tmp/cia-tools/bannertool-1.2.3-linux/bannertool makebanner \
+            -i build-3ds/cia_assets/banner.png \
+            -a build-3ds/cia_assets/jingle.wav \
+            -o build-3ds/kotor3ds.bnr
+          /tmp/cia-tools/bannertool-1.2.3-linux/bannertool makesmdh \
+            -s "KotOR N3DS" \
+            -l "Knights of the Old Republic (Odyssey)" \
+            -p "kotor3ds" \
+            -i build-3ds/cia_assets/icon.png \
+            -f visible,allow3d,recordusage,new3ds \
+            -r regionfree \
+            -o build-3ds/kotor3ds_cia.smdh
+          /tmp/cia-tools/makerom -f cia \
+            -o build-3ds/kotor3ds.cia \
+            -rsf packaging/cia.rsf \
+            -target t -exefslogo \
+            -elf build-3ds/kotor3ds_stripped.elf \
+            -icon build-3ds/kotor3ds_cia.smdh \
+            -banner build-3ds/kotor3ds.bnr \
+            -DAPP_ROMFS="$PWD/romfs"
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: kotor3ds-n3ds-build
           path: |
+            build-3ds/kotor3ds.cia
             build-3ds/kotor3ds.3dsx
             build-3ds/kotor3ds.smdh
             build-host/kotor3ds_cook
@@ -61,37 +93,38 @@ jobs:
             echo "tag_name=" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Generate FBI Install QR Code PNG
+      - name: Generate FBI HOME Menu CIA QR Code PNG
         if: steps.tag.outputs.tag_name != ''
         run: |
-          python3 -m pip install --quiet "qrcode[pil]" pillow
-          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.tag.outputs.tag_name }}/kotor3ds.3dsx"
-          python3 -c "import qrcode; qr = qrcode.QRCode(box_size=10, border=4); qr.add_data('${DOWNLOAD_URL}'); qr.make(fit=True); qr.make_image(fill_color='black', back_color='white').save('build-3ds/kotor3ds_fbi_qr.png')"
+          CIA_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.tag.outputs.tag_name }}/kotor3ds.cia"
+          python3 -c "import qrcode; qr = qrcode.QRCode(box_size=10, border=4); qr.add_data('${CIA_URL}'); qr.make(fit=True); qr.make_image(fill_color='black', back_color='white').save('build-3ds/kotor3ds_cia_fbi_qr.png')"
 
-      - name: Publish GitHub Release with FBI QR Code
+      - name: Publish GitHub Release with HOME Menu CIA & FBI QR Code
         if: steps.tag.outputs.tag_name != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ steps.tag.outputs.tag_name }}"
-          QR_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds_fbi_qr.png"
-          DL_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds.3dsx"
+          QR_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds_cia_fbi_qr.png"
+          CIA_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/kotor3ds.cia"
           NOTES=$(cat <<EOF
-          ## KotOR New 3DS (\`kotor3ds\`) — ${TAG}
+          ## KotOR New 3DS (\`kotor3ds\`) — ${TAG} (HOME Menu \`.cia\` + \`.3dsx\`)
 
-          ### Wireless Install via FBI QR Code (No SD Card Removal)
+          ### Wireless HOME Menu Install via FBI QR Code (Unwrap on 3DS HOME Menu!)
           1. Open **FBI** on your New 3DS.
           2. Select **Remote Install → Scan QR Code**.
-          3. Point your New 3DS camera at the QR code below to install \`kotor3ds.3dsx\` directly to \`sdmc:/3ds/kotor3ds.3dsx\`:
+          3. Scan the QR code below to install \`kotor3ds.cia\` (unlocks **178 MB New 3DS FCRAM + 804 MHz + L2 Cache** and places a wrapped gift icon directly on your **3DS HOME Menu**!):
 
-          ![FBI Install QR Code](${QR_URL})
+          ![FBI HOME Menu CIA Install QR Code](${QR_URL})
 
-          Direct URL: \`${DL_URL}\`
+          Direct CIA URL: \`${CIA_URL}\`
+          *(Also includes \`kotor3ds.3dsx\` if you prefer launching via Homebrew Launcher.)*
           EOF
           )
           gh release create "${TAG}" \
+            build-3ds/kotor3ds.cia \
             build-3ds/kotor3ds.3dsx \
             build-3ds/kotor3ds.smdh \
-            build-3ds/kotor3ds_fbi_qr.png \
-            --title "kotor3ds ${TAG}" \
+            build-3ds/kotor3ds_cia_fbi_qr.png \
+            --title "kotor3ds ${TAG} (HOME Menu .cia + FBI QR)" \
             --notes "${NOTES}"

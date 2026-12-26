@@ -93,7 +93,7 @@ void drawBottomTouchHud(PrintConsole* con,
     std::printf("\x1b[25;1H \x1b[90mCPad:Walk/Move CStick/ABXY:Look SEL:Fly\x1b[0m");
     std::printf("\x1b[26;1H \x1b[90mSD path: sdmc:/3ds/kotor3ds/cooked/    \x1b[0m");
     std::printf("\x1b[28;1H %-38.38s", statusMsg.c_str());
-    std::printf("\x1b[29;1H \x1b[31mPress START to return to Homebrew Menu\x1b[0m");
+    std::printf("\x1b[29;1H \x1b[31mPress HOME or START to exit           \x1b[0m");
 }
 
 } // namespace

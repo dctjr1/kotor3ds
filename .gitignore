@@ -1,6 +1,7 @@
 # Build directories & generated RomFS
 build-*/
 build/
+build-personal-romfs/
 romfs/
 sdcard_out/
 

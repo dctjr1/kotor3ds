@@ -24,26 +24,39 @@ std::vector<SceneEntry> discoverCookedScenes() {
     std::vector<SceneEntry> list;
     struct stat st {};
 
-    // 1. User-cooked KotOR modules/models on SD card first (sdmc:/3ds/kotor3ds/cooked/*)
-    const char* sdRoot = "sdmc:/3ds/kotor3ds/cooked";
-    DIR* d = opendir(sdRoot);
-    if (d) {
+    auto scanCookedRoot = [&](const char* rootPath, const char* tag) {
+        DIR* d = opendir(rootPath);
+        if (!d) return;
+        std::vector<SceneEntry> found;
         while (struct dirent* ent = readdir(d)) {
             if (ent->d_name[0] == '.') continue;
-            std::string subPath = std::string(sdRoot) + "/" + ent->d_name;
-            if (stat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
-                list.push_back({"[SD] " + std::string(ent->d_name), subPath});
+            std::string subPath = std::string(rootPath) + "/" + ent->d_name;
+            // Note: romfs dirent/stat supports directories via opendir fallback too
+            DIR* subDir = opendir(subPath.c_str());
+            bool isDir = (subDir != nullptr) || (stat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
+            if (subDir) closedir(subDir);
+            if (isDir) {
+                found.push_back({std::string(tag) + " " + std::string(ent->d_name), subPath});
             }
         }
         closedir(d);
-    }
-    std::sort(list.begin(), list.end(), [](const SceneEntry& a, const SceneEntry& b) {
-        return a.label < b.label;
-    });
+        std::sort(found.begin(), found.end(), [](const SceneEntry& a, const SceneEntry& b) {
+            return a.label < b.label;
+        });
+        for (auto& e : found) list.push_back(std::move(e));
+    };
 
-    // 2. Built-in RomFS clean-room demo cruiser module
-    if (stat("romfs:/demo", &st) == 0) {
-        list.push_back({"[RomFS] Republic Cruiser Demo", "romfs:/demo"});
+    // 1. Modules baked directly inside the .cia RomFS (romfs:/cooked/*)
+    scanCookedRoot("romfs:/cooked", "[CIA]");
+
+    // 2. Optional override/extra modules on SD card (sdmc:/3ds/kotor3ds/cooked/*)
+    scanCookedRoot("sdmc:/3ds/kotor3ds/cooked", "[SD]");
+
+    // 3. Built-in clean-room demo cruiser module (if present)
+    DIR* demoDir = opendir("romfs:/demo");
+    if (demoDir) {
+        closedir(demoDir);
+        list.push_back({"[Demo] Republic Cruiser Corridor", "romfs:/demo"});
     }
     return list;
 }

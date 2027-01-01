@@ -509,6 +509,19 @@ void KotorHud3DS::drawBottom2D(const OdysseyRenderer3DS& renderer,
     if (!_bottomTarget || !_dynBuf) return;
 
     C2D_TextBufClear(_dynBuf);
+
+    // CRITICAL: C2D_Prepare() does NOT reset C3D_AlphaBlend or TexEnv(1..3)!
+    // Our 3D pass ends with C3D_ColorLogicOp(GPU_LOGICOP_COPY), which disables alpha blending and
+    // causes citro2d's A8/A4 font glyph quads to render as solid rectangular bars unless restored here.
+    for (int stage = 0; stage < 6; ++stage) {
+        C3D_TexEnvInit(C3D_GetTexEnv(stage));
+    }
+    C3D_FragOpMode(GPU_FRAGOPMODE_GL);
+    C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                   GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+
     C2D_Prepare();
     C2D_TargetClear(_bottomTarget, kClrBgDeep);
     C2D_SceneBegin(_bottomTarget);

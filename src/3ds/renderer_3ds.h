@@ -138,6 +138,8 @@ private:
     C3D_RenderTarget* _targetRight {nullptr};
     DVLB_s* _vshDvlb {nullptr};
     shaderProgram_s _program {};
+    C3D_AttrInfo _attrInfo3D {};
+    C3D_BufInfo _bufInfo3D {};
 
     int _uLocProj {-1};
     int _uLocView {-1};

@@ -59,6 +59,12 @@ bool OdysseyRenderer3DS::init() {
     _uLocMatAmb   = shaderInstanceGetUniformLocation(_program.vertexShader, "matAmbient");
     _uLocMatDif   = shaderInstanceGetUniformLocation(_program.vertexShader, "matDiffuse");
 
+    AttrInfo_Init(&_attrInfo3D);
+    AttrInfo_AddLoader(&_attrInfo3D, 0, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(&_attrInfo3D, 1, GPU_FLOAT, 3);
+    AttrInfo_AddLoader(&_attrInfo3D, 2, GPU_FLOAT, 2);
+    AttrInfo_AddLoader(&_attrInfo3D, 3, GPU_FLOAT, 2);
+
     bind3DPipelineState();
     createFallbackWhiteTexture();
     createTargetRingMesh();
@@ -67,17 +73,11 @@ bool OdysseyRenderer3DS::init() {
 
 void OdysseyRenderer3DS::bind3DPipelineState() {
     C3D_BindProgram(&_program);
+    // CRITICAL: Bind our own _attrInfo3D pointer via C3D_SetAttrInfo instead of mutating
+    // C3D_GetAttrInfo(), which aliases citro2d's internal 2D AttrInfo after C2D_Prepare()!
+    C3D_SetAttrInfo(&_attrInfo3D);
 
-    // Re-bind 40-byte OdysseyVertex attribute loaders every 3D pass so citro2d 2D pass never clobbers them
-    C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
-    AttrInfo_Init(attrInfo);
-    AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
-    AttrInfo_AddLoader(attrInfo, 1, GPU_FLOAT, 3);
-    AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2);
-    AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2);
-
-    // Reset unused TexEnv stages (2..5) to clean pass-through after citro2d text/tint rendering
-    for (int stage = 2; stage < 6; ++stage) {
+    for (int stage = 0; stage < 6; ++stage) {
         C3D_TexEnvInit(C3D_GetTexEnv(stage));
     }
 }
@@ -775,9 +775,9 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
 
             if (!bound) {
                 C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocModel, &modelMtx);
-                C3D_BufInfo* bufInfo = C3D_GetBufInfo();
-                BufInfo_Init(bufInfo);
-                BufInfo_Add(bufInfo, inst.vboLinear, sizeof(OdysseyVertex), 4, 0x3210);
+                BufInfo_Init(&_bufInfo3D);
+                BufInfo_Add(&_bufInfo3D, inst.vboLinear, sizeof(OdysseyVertex), 4, 0x3210);
+                C3D_SetBufInfo(&_bufInfo3D);
                 bound = true;
             }
 
@@ -909,9 +909,9 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
         Mtx_Scale(&ringMtx, scale, scale, 1.0f);
         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocModel, &ringMtx);
 
-        C3D_BufInfo* bufInfo = C3D_GetBufInfo();
-        BufInfo_Init(bufInfo);
-        BufInfo_Add(bufInfo, _ringVbo, sizeof(OdysseyVertex), 4, 0x3210);
+        BufInfo_Init(&_bufInfo3D);
+        BufInfo_Add(&_bufInfo3D, _ringVbo, sizeof(OdysseyVertex), 4, 0x3210);
+        C3D_SetBufInfo(&_bufInfo3D);
 
         C3D_TexBind(0, &_whiteTex.tex);
         C3D_TexEnvInit(C3D_GetTexEnv(1));

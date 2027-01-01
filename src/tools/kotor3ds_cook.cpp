@@ -132,6 +132,27 @@ bool cookSingleModel(const ResourceManager& resMgr,
     return true;
 }
 
+void resolveIdlePoseChain(const ResourceManager& resMgr,
+                          const std::vector<uint8_t>& startMdlBytes,
+                          MdlAnimPose& outPose) {
+    outPose = MdlAnimPose{};
+    std::string nextSuper;
+    if (MdlMdxReader::extractAnimationPose(startMdlBytes, "pause1", outPose, &nextSuper)) {
+        return;
+    }
+    for (int hop = 0; hop < 6 && !nextSuper.empty(); ++hop) {
+        std::vector<uint8_t> supBytes;
+        if (!resMgr.loadResource({nextSuper, ResType::Mdl}, supBytes, nullptr)) {
+            break;
+        }
+        std::string parentSuper;
+        if (MdlMdxReader::extractAnimationPose(supBytes, "pause1", outPose, &parentSuper)) {
+            return;
+        }
+        nextSuper = parentSuper;
+    }
+}
+
 bool cookEntityModelSpec(const ResourceManager& resMgr,
                          const EntityModelBuildSpec& spec,
                          uint16_t maxEntTexDim,
@@ -149,8 +170,15 @@ bool cookEntityModelSpec(const ResourceManager& resMgr,
     }
     resMgr.loadResource({spec.bodyModel, ResType::Mdx}, bodyMdx, nullptr);
 
+    // Evaluate natural standing KotOR idle pose ('pause1') via supermodel chain for characters/creatures
+    MdlAnimPose idlePose;
+    const bool isCharacter = !spec.headModel.empty() || (spec.cookedModelName.rfind("chr_", 0) == 0);
+    if (isCharacter) {
+        resolveIdlePoseChain(resMgr, bodyMdl, idlePose);
+    }
+
     ParsedModel bodyParsed;
-    if (!MdlMdxReader::load(bodyMdl, bodyMdx, bodyParsed, &err)) {
+    if (!MdlMdxReader::load(bodyMdl, bodyMdx, bodyParsed, &err, idlePose.empty() ? nullptr : &idlePose)) {
         return false;
     }
 

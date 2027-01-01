@@ -51,11 +51,12 @@ public:
     bool init();
     void shutdown();
 
-    void unloadScene();
+    void unloadScene(bool syncGpu = true);
     bool loadCookedModuleDir(const std::string& dirPath, std::string* err = nullptr);
 
     void update(float dt);
-    void renderFrame(const CameraState& cam, float stereoSlider);
+    // Draws stereoscopic 3D top screen inside an active C3D_FrameBegin..C3D_FrameEnd block
+    void drawTop3D(const CameraState& cam, float stereoSlider, int highlightedEntityIdx = -1);
 
     bool lightmapsEnabled() const { return _useLightmaps; }
     void setLightmapsEnabled(bool en) { _useLightmaps = en; }
@@ -71,15 +72,16 @@ public:
 
     // Checks whether (x, y, footZ) intersects a currently closed blast door
     bool isBlockedByClosedDoor(float x, float y, float footZ) const;
+    // Checks whether a 2D line-of-sight segment crosses any closed blast door
+    bool isSegmentBlockedByClosedDoor(const Vec3& a, const Vec3& b) const;
 
     // Finds best nearby interactive entity (Creature, Door, Placeable) within maxDist meters
-    int findNearestInteractiveEntity(const CameraState& cam, float maxDist = 3.8f) const;
+    int findNearestInteractiveEntity(const CameraState& cam, float maxDist = 3.6f) const;
 
     std::vector<RuntimeEntity>& entities() { return _entities; }
     const std::vector<RuntimeEntity>& entities() const { return _entities; }
     const CookedDialogue* findDialogue(const std::string& dlgResRef) const { return _entityPack.findDialogue(dlgResRef); }
 
-    // Finds spawn position/yaw for a waypoint or door tag (used when transitioning modules)
     bool findSpawnForTag(const std::string& tag, Vec3& outEyePos, float& outYawRad, int& outRoomIdx) const;
 
     void setActiveRoomIndex(int idx) { _activeRoomIdx = idx; }
@@ -126,9 +128,11 @@ private:
     bool loadTextureIfMissing(const std::string& dirPath, const std::string& key);
     bool loadSharedEntityMeshIfMissing(const std::string& dirPath, const std::string& modelName);
     void createFallbackWhiteTexture();
+    void createTargetRingMesh();
+    void bind3DPipelineState();
     bool isRoomVisible(size_t instIdx) const;
     bool isEntityVisible(const RuntimeEntity& ent, const Vec3& camPos) const;
-    void renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod);
+    void renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod, int highlightedEntityIdx);
 
     C3D_RenderTarget* _targetLeft {nullptr};
     C3D_RenderTarget* _targetRight {nullptr};
@@ -143,6 +147,10 @@ private:
     int _uLocMatDif {-1};
 
     GpuTexture _whiteTex {};
+    OdysseyVertex* _ringVbo {nullptr};
+    uint16_t* _ringIbo {nullptr};
+    uint32_t _ringIndexCount {0};
+
     std::unordered_map<std::string, GpuTexture> _textures;
     std::vector<GpuModelInstance> _instances;
     std::unordered_map<std::string, GpuModelInstance> _entityMeshes;

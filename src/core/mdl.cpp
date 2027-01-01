@@ -46,8 +46,9 @@ public:
     MdlParserImpl(const std::vector<uint8_t>& mdlBytes,
                   const std::vector<uint8_t>& mdxBytes,
                   ParsedModel& out,
-                  std::string* err)
-        : _mdl(mdlBytes), _mdxBytes(mdxBytes), _out(out), _err(err) {}
+                  std::string* err,
+                  const MdlAnimPose* pose)
+        : _mdl(mdlBytes), _mdxBytes(mdxBytes), _out(out), _err(err), _pose(pose) {}
 
     bool parse() {
         if (_mdl.size() < 196) {
@@ -118,6 +119,12 @@ public:
             _nodeNames.push_back(toLowerAscii(_mdl.readCStringAt(kMdlDataOffset + off, 32, &ok)));
         }
 
+        _bindWorld.assign(_nodeNames.size(), Mat4::identity());
+        _animWorld.assign(_nodeNames.size(), Mat4::identity());
+        if (!buildSkeletonRecursive(offRootNode, Mat4::identity(), Mat4::identity(), 0)) {
+            return false;
+        }
+
         _out.vertices.clear();
         _out.indices.clear();
         _out.submeshes.clear();
@@ -125,7 +132,7 @@ public:
         _calcMin = {std::numeric_limits<float>::max(), std::numeric_limits<float>::max(), std::numeric_limits<float>::max()};
         _calcMax = {std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest(), std::numeric_limits<float>::lowest()};
 
-        if (!readNodeRecursive(offRootNode, Mat4::identity(), 0)) {
+        if (!readNodeRecursive(offRootNode, Mat4::identity(), Mat4::identity(), 0)) {
             return false;
         }
 
@@ -143,7 +150,72 @@ private:
         if (_err) *_err = msg;
     }
 
-    bool readNodeRecursive(uint32_t relOffset, const Mat4& parentWorld, int depth) {
+    // Pass 1: Precompute both bind-pose and posed world matrices for every skeleton node
+    bool buildSkeletonRecursive(uint32_t relOffset, const Mat4& parentBind, const Mat4& parentAnim, int depth) {
+        if (depth > 256) return false;
+        size_t absOffset = static_cast<size_t>(kMdlDataOffset) + relOffset;
+        if (!_mdl.seek(absOffset)) return false;
+
+        bool ok = false;
+        /*uint16_t flags =*/ _mdl.readUint16LE(&ok);
+        /*uint16_t nodeNum =*/ _mdl.readUint16LE(&ok);
+        uint16_t nameIndex = _mdl.readUint16LE(&ok);
+        _mdl.skip(10);
+
+        Vec3 restPos;
+        restPos.x = _mdl.readFloatLE(&ok);
+        restPos.y = _mdl.readFloatLE(&ok);
+        restPos.z = _mdl.readFloatLE(&ok);
+
+        Quat restRot;
+        restRot.w = _mdl.readFloatLE(&ok);
+        restRot.x = _mdl.readFloatLE(&ok);
+        restRot.y = _mdl.readFloatLE(&ok);
+        restRot.z = _mdl.readFloatLE(&ok);
+
+        ArrayDef childArray = readArrayDef(_mdl, &ok);
+        if (!ok) return false;
+
+        std::string nodeName = (nameIndex < _nodeNames.size()) ? _nodeNames[nameIndex] : "node";
+        Mat4 bindMtx = parentBind * Mat4::fromTRS(restPos, restRot);
+
+        Vec3 animPos = restPos;
+        Quat animRot = restRot;
+        if (_pose && !_pose->empty()) {
+            if (nodeName != "rootdummy" && nodeName != "cutscenedummy") {
+                auto pit = _pose->posOverrides.find(nodeName);
+                if (pit != _pose->posOverrides.end()) {
+                    animPos = pit->second;
+                }
+            }
+            auto rit = _pose->rotOverrides.find(nodeName);
+            if (rit != _pose->rotOverrides.end()) {
+                animRot = rit->second;
+            }
+        }
+        Mat4 animMtx = parentAnim * Mat4::fromTRS(animPos, animRot);
+
+        if (nameIndex < _nodeNames.size()) {
+            _bindWorld[nameIndex] = bindMtx;
+            _animWorld[nameIndex] = animMtx;
+        }
+        if (nodeName == "headhook") {
+            _out.hasHeadHook = true;
+            _out.headHookMtx = animMtx;
+        }
+
+        std::vector<uint32_t> childOffsets;
+        if (childArray.count > 0) {
+            childOffsets = _mdl.readUint32ArrayAt(kMdlDataOffset + childArray.offset, childArray.count, &ok);
+            if (!ok) return false;
+        }
+        for (uint32_t ch : childOffsets) {
+            if (!buildSkeletonRecursive(ch, bindMtx, animMtx, depth + 1)) return false;
+        }
+        return true;
+    }
+
+    bool readNodeRecursive(uint32_t relOffset, const Mat4& parentBind, const Mat4& parentAnim, int depth) {
         if (depth > 256) {
             setErr("MDL node hierarchy exceeded maximum recursion depth");
             return false;
@@ -182,14 +254,9 @@ private:
         }
 
         std::string nodeName = (nameIndex < _nodeNames.size()) ? _nodeNames[nameIndex] : "node";
-        Mat4 worldMtx = parentWorld * Mat4::fromTRS(restPos, restRot);
+        Mat4 bindMtx = (nameIndex < _bindWorld.size()) ? _bindWorld[nameIndex] : (parentBind * Mat4::fromTRS(restPos, restRot));
+        Mat4 animMtx = (nameIndex < _animWorld.size()) ? _animWorld[nameIndex] : (parentAnim * Mat4::fromTRS(restPos, restRot));
 
-        if (nodeName == "headhook") {
-            _out.hasHeadHook = true;
-            _out.headHookMtx = worldMtx;
-        }
-
-        // Read child pointer list now before any subheaders alter _mdl cursor
         std::vector<uint32_t> childOffsets;
         if (childArray.count > 0) {
             childOffsets = _mdl.readUint32ArrayAt(kMdlDataOffset + childArray.offset, childArray.count, &ok);
@@ -199,23 +266,21 @@ private:
             }
         }
 
-        // In BioWare MDL node layouts, light/emitter/reference headers precede mesh if combined,
-        // though in practice nodes are one specialization; handle in exact order matching reone:
         if (flags & MdlNodeFlags::Mesh) {
-            if (!readMeshNode(flags, nodeName, worldMtx)) {
+            if (!readMeshNode(flags, nodeName, bindMtx, animMtx)) {
                 return false;
             }
         }
 
         for (uint32_t childOff : childOffsets) {
-            if (!readNodeRecursive(childOff, worldMtx, depth + 1)) {
+            if (!readNodeRecursive(childOff, bindMtx, animMtx, depth + 1)) {
                 return false;
             }
         }
         return true;
     }
 
-    bool readMeshNode(uint16_t flags, const std::string& nodeName, const Mat4& worldMtx) {
+    bool readMeshNode(uint16_t flags, const std::string& nodeName, const Mat4& bindMtx, const Mat4& animMtx) {
         bool ok = false;
         /*uint32_t fp1 =*/ _mdl.readUint32LE(&ok);
         /*uint32_t fp2 =*/ _mdl.readUint32LE(&ok);
@@ -278,6 +343,34 @@ private:
             return false;
         }
 
+        const bool isSkin = (flags & MdlNodeFlags::Skin) != 0;
+        uint32_t offMdxWeights = 0;
+        uint32_t offMdxBones   = 0;
+        std::vector<Mat4> boneDeltas;
+        std::vector<bool> boneValid;
+
+        if (isSkin && _pose && !_pose->empty()) {
+            _mdl.skip(12); // unknown ArrayDef in Skin subheader
+            offMdxWeights       = _mdl.readUint32LE(&ok);
+            offMdxBones         = _mdl.readUint32LE(&ok);
+            uint32_t offBoneMap = _mdl.readUint32LE(&ok);
+            uint32_t numBones   = _mdl.readUint32LE(&ok);
+            if (ok && numBones > 0 && numBones <= 256) {
+                std::vector<float> bmap = _mdl.readFloatArrayAt(kMdlDataOffset + offBoneMap, numBones, &ok);
+                if (ok) {
+                    boneDeltas.assign(64, Mat4::identity());
+                    boneValid.assign(64, false);
+                    for (uint32_t nIdx = 0; nIdx < numBones && nIdx < _bindWorld.size(); ++nIdx) {
+                        int bIdx = static_cast<int>(bmap[nIdx]);
+                        if (bIdx >= 0 && bIdx < 64) {
+                            boneDeltas[static_cast<size_t>(bIdx)] = _animWorld[nIdx] * _bindWorld[nIdx].inverseRigid();
+                            boneValid[static_cast<size_t>(bIdx)] = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // Skip non-rendered collision/walkmesh/door-portal helper meshes
         const bool isWalkmesh = (flags & MdlNodeFlags::AABB) != 0;
         const bool isUntexturedPortal = tex1.empty() &&
@@ -286,9 +379,8 @@ private:
             return true;
         }
 
-        // In Odyssey binary MDLs, both rigid and skin mesh vertices are authored in their node's rest space
         const bool isSaber = (flags & MdlNodeFlags::Saber) != 0;
-        const Mat4& xform = worldMtx;
+        const Mat4& rigidXform = animMtx;
 
         std::vector<OdysseyVertex> localVerts;
 
@@ -305,8 +397,8 @@ private:
 
             localVerts.resize(numVertices);
             for (uint16_t i = 0; i < numVertices; ++i) {
-                Vec3 p = xform.transformPoint({sv[3 * i], sv[3 * i + 1], sv[3 * i + 2]});
-                Vec3 n = xform.transformNormal({sn[3 * i], sn[3 * i + 1], sn[3 * i + 2]});
+                Vec3 p = rigidXform.transformPoint({sv[3 * i], sv[3 * i + 1], sv[3 * i + 2]});
+                Vec3 n = rigidXform.transformNormal({sn[3 * i], sn[3 * i + 1], sn[3 * i + 2]});
                 localVerts[i] = {p.x, p.y, p.z, n.x, n.y, n.z, st[2 * i], st[2 * i + 1], 0.0f, 0.0f};
             }
         } else if (mdxVertexSize > 0 && !_mdxBytes.empty()) {
@@ -315,6 +407,10 @@ private:
                 setErr("MDX vertex slice out of bounds for node " + nodeName);
                 return false;
             }
+            const bool canSkin = isSkin && !boneDeltas.empty() &&
+                                 (offMdxWeights + 16 <= mdxVertexSize) &&
+                                 (offMdxBones + 16 <= mdxVertexSize);
+
             localVerts.resize(numVertices);
             for (uint16_t i = 0; i < numVertices; ++i) {
                 const uint8_t* base = _mdxBytes.data() + offMdxData + static_cast<size_t>(i) * mdxVertexSize;
@@ -341,17 +437,44 @@ private:
                     v1 = readFloatFromBytesLE(base + offMdxUV2 + 4);
                 }
 
-                Vec3 wp = xform.transformPoint(p);
-                Vec3 wn = xform.transformNormal(n);
+                Vec3 wp, wn;
+                if (canSkin) {
+                    Vec3 bindPos = bindMtx.transformPoint(p);
+                    Vec3 bindNrm = bindMtx.transformNormal(n);
+                    Vec3 sumP{0.0f, 0.0f, 0.0f};
+                    Vec3 sumN{0.0f, 0.0f, 0.0f};
+                    float totalW = 0.0f;
+                    for (int k = 0; k < 4; ++k) {
+                        float w = readFloatFromBytesLE(base + offMdxWeights + k * 4);
+                        int bIdx = static_cast<int>(readFloatFromBytesLE(base + offMdxBones + k * 4));
+                        if (w > 1e-4f && bIdx >= 0 && static_cast<size_t>(bIdx) < boneValid.size() &&
+                            boneValid[static_cast<size_t>(bIdx)]) {
+                            const Mat4& dm = boneDeltas[static_cast<size_t>(bIdx)];
+                            sumP = sumP + dm.transformPoint(bindPos) * w;
+                            sumN = sumN + dm.transformNormal(bindNrm) * w;
+                            totalW += w;
+                        }
+                    }
+                    if (totalW > 1e-4f) {
+                        wp = sumP * (1.0f / totalW);
+                        float nl = std::sqrt(sumN.x * sumN.x + sumN.y * sumN.y + sumN.z * sumN.z);
+                        wn = (nl > 1e-5f) ? (sumN * (1.0f / nl)) : bindNrm;
+                    } else {
+                        wp = bindPos;
+                        wn = bindNrm;
+                    }
+                } else {
+                    wp = rigidXform.transformPoint(p);
+                    wn = rigidXform.transformNormal(n);
+                }
                 localVerts[i] = {wp.x, wp.y, wp.z, wn.x, wn.y, wn.z, u0, v0, u1, v1};
             }
         } else if (offMdlVerts > 0) {
-            // Fallback to MDL embedded vertex positions when MDX stride is 0
             std::vector<float> mv = _mdl.readFloatArrayAt(kMdlDataOffset + offMdlVerts, 3u * numVertices, &ok);
             if (!ok) return true;
             localVerts.resize(numVertices);
             for (uint16_t i = 0; i < numVertices; ++i) {
-                Vec3 wp = xform.transformPoint({mv[3 * i], mv[3 * i + 1], mv[3 * i + 2]});
+                Vec3 wp = rigidXform.transformPoint({mv[3 * i], mv[3 * i + 1], mv[3 * i + 2]});
                 localVerts[i] = {wp.x, wp.y, wp.z, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             }
         } else {
@@ -376,12 +499,11 @@ private:
                 }
             }
             if (!gotIdxArray) {
-                // Fallback: read directly from 32-byte MDL Face structs
                 if (_mdl.seek(kMdlDataOffset + faceArray.offset) &&
                     _mdl.canRead(static_cast<size_t>(faceArray.count) * 32)) {
                     localIndices.reserve(static_cast<size_t>(faceArray.count) * 3);
                     for (uint32_t f = 0; f < faceArray.count; ++f) {
-                        _mdl.skip(26); // normal(12) + dist(4) + mat(4) + adj(6)
+                        _mdl.skip(26);
                         localIndices.push_back(_mdl.readUint16LE(&ok));
                         localIndices.push_back(_mdl.readUint16LE(&ok));
                         localIndices.push_back(_mdl.readUint16LE(&ok));
@@ -394,7 +516,6 @@ private:
             return true;
         }
 
-        // PICA200 uses uint16_t indices; ensure combined buffer stays <= 65535 vertices
         if (_out.vertices.size() + localVerts.size() > 65535) {
             return true;
         }
@@ -435,7 +556,10 @@ private:
     const std::vector<uint8_t>& _mdxBytes;
     ParsedModel& _out;
     std::string* _err;
+    const MdlAnimPose* _pose {nullptr};
     std::vector<std::string> _nodeNames;
+    std::vector<Mat4> _bindWorld;
+    std::vector<Mat4> _animWorld;
     Vec3 _calcMin {};
     Vec3 _calcMax {};
 };
@@ -445,9 +569,149 @@ private:
 bool MdlMdxReader::load(const std::vector<uint8_t>& mdlBytes,
                         const std::vector<uint8_t>& mdxBytes,
                         ParsedModel& outModel,
-                        std::string* err) {
-    MdlParserImpl parser(mdlBytes, mdxBytes, outModel, err);
+                        std::string* err,
+                        const MdlAnimPose* animPose) {
+    MdlParserImpl parser(mdlBytes, mdxBytes, outModel, err, animPose);
     return parser.parse();
+}
+
+bool MdlMdxReader::extractAnimationPose(const std::vector<uint8_t>& mdlBytes,
+                                        const std::string& animName,
+                                        MdlAnimPose& outPose,
+                                        std::string* outSuperModel) {
+    outPose = MdlAnimPose{};
+    if (mdlBytes.size() < 196) return false;
+
+    BinaryReader r(mdlBytes);
+    bool ok = false;
+    if (r.readUint32LE(&ok) != 0 || !ok) return false;
+
+    // Supermodel name at offset 12 + 80 + 56 = 148
+    std::string superName = toLowerAscii(r.readCStringAt(kMdlDataOffset + 80 + 56, 32, &ok));
+    if (superName == "null") superName.clear();
+    if (outSuperModel) *outSuperModel = superName;
+
+    // Node name table at offset 12 + 184 = 196
+    if (!r.seek(kMdlDataOffset + 184)) return false;
+    ArrayDef nameArr = readArrayDef(r, &ok);
+    if (!ok || nameArr.count == 0) return false;
+    std::vector<uint32_t> namePtrs = r.readUint32ArrayAt(kMdlDataOffset + nameArr.offset, nameArr.count, &ok);
+    if (!ok) return false;
+
+    std::vector<std::string> nodeNames;
+    nodeNames.reserve(namePtrs.size());
+    for (uint32_t off : namePtrs) {
+        nodeNames.push_back(toLowerAscii(r.readCStringAt(kMdlDataOffset + off, 32, &ok)));
+    }
+
+    // Animation array at offset 12 + 80 + 8 = 100
+    if (!r.seek(kMdlDataOffset + 88)) return false;
+    ArrayDef animArr = readArrayDef(r, &ok);
+    if (!ok || animArr.count == 0) return false;
+    std::vector<uint32_t> animPtrs = r.readUint32ArrayAt(kMdlDataOffset + animArr.offset, animArr.count, &ok);
+    if (!ok) return false;
+
+    std::string targetAnim = toLowerAscii(animName);
+    uint32_t chosenAnimOff = 0;
+    bool found = false;
+
+    for (uint32_t ap : animPtrs) {
+        std::string nm = toLowerAscii(r.readCStringAt(kMdlDataOffset + ap + 8, 32, &ok));
+        if (ok && nm == targetAnim) {
+            chosenAnimOff = ap;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        for (uint32_t ap : animPtrs) {
+            std::string nm = toLowerAscii(r.readCStringAt(kMdlDataOffset + ap + 8, 32, &ok));
+            if (ok && (nm == "cpose1" || nm == "default" || nm == "pause2")) {
+                chosenAnimOff = ap;
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) return false;
+
+    if (!r.seek(kMdlDataOffset + chosenAnimOff + 40)) return false;
+    uint32_t animRootRel = r.readUint32LE(&ok);
+    if (!ok) return false;
+
+    // Traverse animation node tree and sample keyframe 0 for Position (type 8) & Orientation (type 20)
+    std::vector<uint32_t> stack;
+    stack.push_back(animRootRel);
+    size_t visited = 0;
+    while (!stack.empty() && visited < 2048) {
+        uint32_t rel = stack.back();
+        stack.pop_back();
+        ++visited;
+
+        if (!r.seek(kMdlDataOffset + rel)) continue;
+        /*uint16_t fl =*/ r.readUint16LE(&ok);
+        /*uint16_t nn =*/ r.readUint16LE(&ok);
+        uint16_t nIdx = r.readUint16LE(&ok);
+        if (!ok) continue;
+
+        if (!r.seek(kMdlDataOffset + rel + 44)) continue;
+        ArrayDef childArr = readArrayDef(r, &ok);
+        ArrayDef ctrlArr  = readArrayDef(r, &ok);
+        ArrayDef dataArr  = readArrayDef(r, &ok);
+        if (!ok) continue;
+
+        if (nIdx < nodeNames.size() && ctrlArr.count > 0 && dataArr.count > 0) {
+            const std::string& bname = nodeNames[nIdx];
+            for (uint32_t ki = 0; ki < ctrlArr.count; ++ki) {
+                if (!r.seek(kMdlDataOffset + ctrlArr.offset + ki * 16)) break;
+                uint32_t ctype = r.readUint32LE(&ok);
+                /*uint16_t unk =*/ r.readUint16LE(&ok);
+                uint16_t nrows = r.readUint16LE(&ok);
+                /*uint16_t tkey =*/ r.readUint16LE(&ok);
+                uint16_t dkey  = r.readUint16LE(&ok);
+                uint8_t ncols  = r.readUint8(&ok);
+                if (!ok || nrows == 0) continue;
+
+                uint8_t baseCols = ncols & 0x0Fu;
+                size_t dataPos = static_cast<size_t>(kMdlDataOffset) + dataArr.offset + static_cast<size_t>(dkey) * 4;
+                if (ctype == 8 && baseCols == 3 && r.seek(dataPos)) {
+                    Vec3 p;
+                    p.x = r.readFloatLE(&ok);
+                    p.y = r.readFloatLE(&ok);
+                    p.z = r.readFloatLE(&ok);
+                    if (ok) outPose.posOverrides[bname] = p;
+                } else if (ctype == 20 && baseCols == 4 && r.seek(dataPos)) {
+                    // Uncompressed orientation key stores (x, y, z, w)
+                    Quat q;
+                    q.x = r.readFloatLE(&ok);
+                    q.y = r.readFloatLE(&ok);
+                    q.z = r.readFloatLE(&ok);
+                    q.w = r.readFloatLE(&ok);
+                    if (ok) outPose.rotOverrides[bname] = q;
+                } else if (ctype == 20 && baseCols == 2 && r.seek(dataPos)) {
+                    // Compressed 32-bit 11-11-10 quaternion key
+                    uint32_t pk = r.readUint32LE(&ok);
+                    if (ok) {
+                        Quat q;
+                        q.x = 1.0f - static_cast<float>(pk & 0x7FFu) / 1023.0f;
+                        q.y = 1.0f - static_cast<float>((pk >> 11) & 0x7FFu) / 1023.0f;
+                        q.z = 1.0f - static_cast<float>(pk >> 22) / 511.0f;
+                        float s2 = q.x * q.x + q.y * q.y + q.z * q.z;
+                        q.w = (s2 < 1.0f) ? -std::sqrt(1.0f - s2) : 0.0f;
+                        outPose.rotOverrides[bname] = q;
+                    }
+                }
+            }
+        }
+
+        if (childArr.count > 0) {
+            std::vector<uint32_t> ch = r.readUint32ArrayAt(kMdlDataOffset + childArr.offset, childArr.count, &ok);
+            if (ok) {
+                for (uint32_t c : ch) stack.push_back(c);
+            }
+        }
+    }
+    return !outPose.empty();
 }
 
 void MdlMdxReader::weldHeadAndOverrideTextures(ParsedModel& body,

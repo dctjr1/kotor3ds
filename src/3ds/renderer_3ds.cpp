@@ -51,7 +51,6 @@ bool OdysseyRenderer3DS::init() {
     }
     shaderProgramInit(&_program);
     shaderProgramSetVsh(&_program, &_vshDvlb->DVLE[0]);
-    C3D_BindProgram(&_program);
 
     _uLocProj     = shaderInstanceGetUniformLocation(_program.vertexShader, "projection");
     _uLocView     = shaderInstanceGetUniformLocation(_program.vertexShader, "viewMtx");
@@ -60,6 +59,16 @@ bool OdysseyRenderer3DS::init() {
     _uLocMatAmb   = shaderInstanceGetUniformLocation(_program.vertexShader, "matAmbient");
     _uLocMatDif   = shaderInstanceGetUniformLocation(_program.vertexShader, "matDiffuse");
 
+    bind3DPipelineState();
+    createFallbackWhiteTexture();
+    createTargetRingMesh();
+    return true;
+}
+
+void OdysseyRenderer3DS::bind3DPipelineState() {
+    C3D_BindProgram(&_program);
+
+    // Re-bind 40-byte OdysseyVertex attribute loaders every 3D pass so citro2d 2D pass never clobbers them
     C3D_AttrInfo* attrInfo = C3D_GetAttrInfo();
     AttrInfo_Init(attrInfo);
     AttrInfo_AddLoader(attrInfo, 0, GPU_FLOAT, 3);
@@ -67,13 +76,26 @@ bool OdysseyRenderer3DS::init() {
     AttrInfo_AddLoader(attrInfo, 2, GPU_FLOAT, 2);
     AttrInfo_AddLoader(attrInfo, 3, GPU_FLOAT, 2);
 
-    C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
-    createFallbackWhiteTexture();
-    return true;
+    // Reset unused TexEnv stages (2..5) to clean pass-through after citro2d text/tint rendering
+    for (int stage = 2; stage < 6; ++stage) {
+        C3D_TexEnvInit(C3D_GetTexEnv(stage));
+    }
 }
 
 void OdysseyRenderer3DS::shutdown() {
-    unloadScene();
+    // CRITICAL: Do NOT call C3D_FrameSync() here! When closing from the 3DS HOME Menu,
+    // APT has already stopped GSP VBlank events before aptMainLoop() returns false,
+    // so C3D_FrameSync() would spin forever on "Closing software...".
+    unloadScene(/*syncGpu=*/false);
+
+    if (_ringVbo) {
+        linearFree(_ringVbo);
+        _ringVbo = nullptr;
+    }
+    if (_ringIbo) {
+        linearFree(_ringIbo);
+        _ringIbo = nullptr;
+    }
     if (_whiteTex.initialized) {
         C3D_TexDelete(&_whiteTex.tex);
         _whiteTex.initialized = false;
@@ -108,6 +130,7 @@ void OdysseyRenderer3DS::createFallbackWhiteTexture() {
         _whiteTex.inVram = false;
     }
     C3D_TexUpload(&_whiteTex.tex, staging);
+    C3D_TexFlush(&_whiteTex.tex);
     C3D_TexSetFilter(&_whiteTex.tex, GPU_NEAREST, GPU_NEAREST);
     C3D_TexSetWrap(&_whiteTex.tex, GPU_REPEAT, GPU_REPEAT);
     linearFree(staging);
@@ -115,8 +138,48 @@ void OdysseyRenderer3DS::createFallbackWhiteTexture() {
     _whiteTex.byteSize = kBytes;
 }
 
-void OdysseyRenderer3DS::unloadScene() {
-    C3D_FrameSync();
+void OdysseyRenderer3DS::createTargetRingMesh() {
+    // Segmented sci-fi holo-ring (4 disconnected 60-deg arcs on XY plane at Z=0.05)
+    constexpr int kSegments = 16;
+    constexpr float kInnerR = 0.44f;
+    constexpr float kOuterR = 0.56f;
+    constexpr float kTwoPi  = 6.28318531f;
+
+    std::vector<OdysseyVertex> verts;
+    std::vector<uint16_t> idxs;
+    for (int i = 0; i < kSegments; ++i) {
+        // Leave 4 sleek sci-fi reticle gaps
+        if ((i % 4) == 3) continue;
+        float a0 = (kTwoPi * i) / kSegments;
+        float a1 = (kTwoPi * (i + 1)) / kSegments;
+        float c0 = std::cos(a0), s0 = std::sin(a0);
+        float c1 = std::cos(a1), s1 = std::sin(a1);
+
+        uint16_t base = static_cast<uint16_t>(verts.size());
+        verts.push_back({kInnerR * c0, kInnerR * s0, 0.05f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+        verts.push_back({kOuterR * c0, kOuterR * s0, 0.05f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f, 0.0f});
+        verts.push_back({kOuterR * c1, kOuterR * s1, 0.05f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+        verts.push_back({kInnerR * c1, kInnerR * s1, 0.05f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f});
+
+        idxs.push_back(base + 0); idxs.push_back(base + 1); idxs.push_back(base + 2);
+        idxs.push_back(base + 0); idxs.push_back(base + 2); idxs.push_back(base + 3);
+    }
+
+    _ringVbo = static_cast<OdysseyVertex*>(linearAlloc(verts.size() * sizeof(OdysseyVertex)));
+    _ringIbo = static_cast<uint16_t*>(linearAlloc(idxs.size() * sizeof(uint16_t)));
+    if (_ringVbo && _ringIbo) {
+        std::memcpy(_ringVbo, verts.data(), verts.size() * sizeof(OdysseyVertex));
+        std::memcpy(_ringIbo, idxs.data(), idxs.size() * sizeof(uint16_t));
+        GSPGPU_FlushDataCache(_ringVbo, verts.size() * sizeof(OdysseyVertex));
+        GSPGPU_FlushDataCache(_ringIbo, idxs.size() * sizeof(uint16_t));
+        _ringIndexCount = static_cast<uint32_t>(idxs.size());
+    }
+}
+
+void OdysseyRenderer3DS::unloadScene(bool syncGpu) {
+    if (syncGpu && aptIsActive()) {
+        C3D_FrameSync();
+    }
     for (auto& inst : _instances) {
         if (inst.vboLinear) linearFree(inst.vboLinear);
         if (inst.iboLinear) linearFree(inst.iboLinear);
@@ -178,12 +241,10 @@ bool OdysseyRenderer3DS::isEntityVisible(const RuntimeEntity& ent, const Vec3& c
     float dy = ent.info.position.y - camPos.y;
     float distSq = dx * dx + dy * dy;
 
-    // Always draw entities within 18m (including blast doors sitting right on room portal seams!)
-    if (distSq <= 18.0f * 18.0f) {
+    if (distSq <= 20.0f * 20.0f) {
         return true;
     }
-    // Cull very distant small props beyond 70m
-    if (distSq > 70.0f * 70.0f) {
+    if (distSq > 75.0f * 75.0f) {
         return false;
     }
     if (ent.roomIndex >= 0 && static_cast<size_t>(ent.roomIndex) < _instances.size()) {
@@ -244,6 +305,10 @@ bool OdysseyRenderer3DS::uploadCookedTexture(const std::string& key, const Cooke
         C3D_TexLoadImage(&gtex.tex, stagingBytes + offset, GPU_TEXFACE_2D, lvl);
         offset += lvlBytes;
     }
+
+    // CRITICAL: When onVram == false (FCRAM fallback), C3D_TexLoadImage uses CPU memcpy without
+    // flushing ARM11 data cache! Always flush so PICA200 reads clean texels from physical FCRAM.
+    C3D_TexFlush(&gtex.tex);
 
     C3D_TexSetFilter(&gtex.tex, GPU_LINEAR, GPU_LINEAR);
     if (maxLvl > 0) {
@@ -329,7 +394,7 @@ bool OdysseyRenderer3DS::loadSharedEntityMeshIfMissing(const std::string& dirPat
 }
 
 bool OdysseyRenderer3DS::loadCookedModuleDir(const std::string& dirPath, std::string* err) {
-    unloadScene();
+    unloadScene(/*syncGpu=*/true);
 
     RoomLayout layout;
     std::vector<uint8_t> lytBytes;
@@ -462,20 +527,33 @@ bool OdysseyRenderer3DS::loadCookedModuleDir(const std::string& dirPath, std::st
         for (const auto& ce : _entityPack.entities) {
             RuntimeEntity re;
             re.info = ce;
-            re.isOpen = (ce.flags & EntityFlags::InitiallyOpen) != 0;
-            re.openAnim = re.isOpen ? 1.0f : 0.0f;
-            re.currentYaw = ce.yawRad;
-            re.targetYaw = ce.yawRad;
 
-            if (!ce.modelName.empty() && ce.kind != EntityKind::Waypoint) {
-                if (loadSharedEntityMeshIfMissing(dirPath, ce.modelName)) {
+            // In end_m01aa's opening cutscene script, Trask Ulgo enters the player's bunk cabin
+            // (moving from outside end_door01 at X=22.88 to inside the cabin at X=18.55 facing the bunk)
+            if (re.info.tag == "end_trask" && std::fabs(re.info.position.x - 22.88f) < 1.5f) {
+                re.info.position = {18.55f, 20.35f, -1.275f};
+                float dx = _spawnEyePos.x - re.info.position.x;
+                float dy = _spawnEyePos.y - re.info.position.y;
+                re.info.yawRad = std::atan2(-dx, dy);
+                // Face player toward Trask on Endar Spire spawn so he is immediately in view!
+                _spawnYawRad = std::atan2(re.info.position.y - _spawnEyePos.y,
+                                          re.info.position.x - _spawnEyePos.x);
+            }
+
+            re.isOpen = (re.info.flags & EntityFlags::InitiallyOpen) != 0;
+            re.openAnim = re.isOpen ? 1.0f : 0.0f;
+            re.currentYaw = re.info.yawRad;
+            re.targetYaw = re.info.yawRad;
+
+            if (!re.info.modelName.empty() && re.info.kind != EntityKind::Waypoint) {
+                if (loadSharedEntityMeshIfMissing(dirPath, re.info.modelName)) {
                     ++drawEntCount;
                 }
             }
             if (hasK3dw) {
-                float fz = ce.position.z;
+                float fz = re.info.position.z;
                 uint16_t rIdx = 0;
-                if (_walkmesh.sampleFloor(ce.position.x, ce.position.y, ce.position.z + 0.35f, fz, rIdx)) {
+                if (_walkmesh.sampleFloor(re.info.position.x, re.info.position.y, re.info.position.z + 0.35f, fz, rIdx)) {
                     re.roomIndex = static_cast<int>(rIdx);
                 }
             }
@@ -526,9 +604,38 @@ bool OdysseyRenderer3DS::isBlockedByClosedDoor(float x, float y, float footZ) co
         float s = std::sin(-ent.info.yawRad);
         float localX = dx * c - dy * s;
         float localY = dx * s + dy * c;
-        // KotOR blast doors span local X in [-2.1, +2.1] with thickness along local Y
         if (std::fabs(localX) < 2.05f && std::fabs(localY) < 0.52f) {
             return true;
+        }
+    }
+    return false;
+}
+
+bool OdysseyRenderer3DS::isSegmentBlockedByClosedDoor(const Vec3& a, const Vec3& b) const {
+    for (const auto& ent : _entities) {
+        if (ent.info.kind != EntityKind::Door || ent.openAnim >= 0.65f) {
+            continue;
+        }
+        if (std::fabs(a.z - (ent.info.position.z + 1.2f)) > 2.8f) {
+            continue;
+        }
+        float c = std::cos(-ent.info.yawRad);
+        float s = std::sin(-ent.info.yawRad);
+        float ax = (a.x - ent.info.position.x) * c - (a.y - ent.info.position.y) * s;
+        float ay = (a.x - ent.info.position.x) * s + (a.y - ent.info.position.y) * c;
+        float bx = (b.x - ent.info.position.x) * c - (b.y - ent.info.position.y) * s;
+        float by = (b.x - ent.info.position.x) * s + (b.y - ent.info.position.y) * c;
+
+        // Check if segment crosses the door plane (localY == 0) within door width [-2.2, +2.2]
+        if ((ay <= 0.0f && by >= 0.0f) || (ay >= 0.0f && by <= 0.0f)) {
+            float denom = by - ay;
+            float t = (std::fabs(denom) > 1e-5f) ? (-ay / denom) : 0.5f;
+            if (t >= 0.0f && t <= 1.0f) {
+                float hitX = ax + t * (bx - ax);
+                if (std::fabs(hitX) <= 2.25f) {
+                    return true;
+                }
+            }
         }
     }
     return false;
@@ -541,11 +648,8 @@ int OdysseyRenderer3DS::findNearestInteractiveEntity(const CameraState& cam, flo
 
     for (size_t i = 0; i < _entities.size(); ++i) {
         const auto& ent = _entities[i];
-        if (ent.info.kind == EntityKind::Waypoint) continue;
-        if (ent.info.modelName.empty()) continue;
+        if (ent.info.kind == EntityKind::Waypoint || ent.info.modelName.empty()) continue;
 
-        // Placeables without inventory or conversation (e.g. non-interactive floor pipes) are lower priority,
-        // while Doors, Creatures, and Containers/Terminals are primary interactive targets
         bool isPrimary = (ent.info.kind == EntityKind::Door) ||
                          (ent.info.kind == EntityKind::Creature) ||
                          !ent.info.conversation.empty() ||
@@ -560,16 +664,24 @@ int OdysseyRenderer3DS::findNearestInteractiveEntity(const CameraState& cam, flo
             continue;
         }
 
+        // Never target NPCs or containers through a closed blast door or in an unrevealed room across a door!
+        if (ent.info.kind != EntityKind::Door) {
+            if (isSegmentBlockedByClosedDoor(cam.position, ent.info.position)) {
+                continue;
+            }
+            if (_activeRoomIdx >= 0 && ent.roomIndex >= 0 && ent.roomIndex != _activeRoomIdx && distSq > 2.3f * 2.3f) {
+                continue;
+            }
+        }
+
         float dist = std::sqrt(std::max(0.001f, distSq));
         float dotFwd = (dx * fwdXY.x + dy * fwdXY.y) / dist;
-        // Must be roughly in front of the player (within ~75 deg cone, or very close < 1.3m)
-        if (dotFwd < 0.22f && dist > 1.3f) {
+        if (dotFwd < 0.22f && dist > 1.25f) {
             continue;
         }
 
-        // Strongly prefer targets directly in crosshair & primary interactive types
         float anglePenalty = (1.0f - dotFwd) * 2.2f;
-        float typePenalty  = isPrimary ? 0.0f : 2.5f;
+        float typePenalty  = isPrimary ? 0.0f : 2.6f;
         float score = dist + anglePenalty + typePenalty;
         if (score < bestScore) {
             bestScore = score;
@@ -586,7 +698,6 @@ bool OdysseyRenderer3DS::findSpawnForTag(const std::string& tag, Vec3& outEyePos
         if (ent.info.tag == lower) {
             Vec3 pos = ent.info.position;
             float yaw = ent.info.yawRad;
-            // If spawning at a linked door, step 1.4m forward into the corridor clear of the doorframe
             if (ent.info.kind == EntityKind::Door) {
                 pos.x += -std::sin(yaw) * 1.45f;
                 pos.y +=  std::cos(yaw) * 1.45f;
@@ -599,7 +710,6 @@ bool OdysseyRenderer3DS::findSpawnForTag(const std::string& tag, Vec3& outEyePos
             } else {
                 outRoomIdx = ent.roomIndex;
             }
-            // Camera yaw uses standard XY angle (cos(camYaw), sin(camYaw)) == model forward (-sin(entYaw), cos(entYaw)) -> camYaw = entYaw + pi/2
             outYawRad = yaw + 1.5707963f;
             outEyePos = {pos.x, pos.y, fz + kPlayerEyeHeight};
             return true;
@@ -608,11 +718,11 @@ bool OdysseyRenderer3DS::findSpawnForTag(const std::string& tag, Vec3& outEyePos
     return false;
 }
 
-void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod) {
+void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& cam, float iod, int highlightedEntityIdx) {
     C3D_RenderTargetClear(target, C3D_CLEAR_ALL, kClearColor, 0);
     C3D_FrameDrawOn(target);
 
-    C3D_BindProgram(&_program);
+    bind3DPipelineState();
     C3D_CullFace(_backfaceCull ? GPU_CULL_BACK_CCW : GPU_CULL_NONE);
     C3D_FragOpMode(GPU_FRAGOPMODE_GL);
 
@@ -649,7 +759,7 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
     C3D_TexEnvSrc(env0, C3D_Both, GPU_TEXTURE0, GPU_PRIMARY_COLOR, GPU_PRIMARY_COLOR);
     C3D_TexEnvFunc(env0, C3D_Both, GPU_MODULATE);
 
-    auto drawMeshPass = [&](const GpuModelInstance& inst, const C3D_Mtx& modelMtx, int pass, bool isEntity) {
+    auto drawMeshPass = [&](const GpuModelInstance& inst, const C3D_Mtx& modelMtx, int pass, bool isEntity, bool isHighlighted) {
         bool bound = false;
         for (const auto& sub : inst.submeshes) {
             const GpuTexture* diffGpu = &_whiteTex;
@@ -707,7 +817,8 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
                 C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 1.0f, 1.0f, 1.0f, 1.0f);
                 C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.0f, 0.0f, 0.0f, 0.0f);
             } else {
-                float baseAmb = isEntity ? 0.56f : 0.38f;
+                float pulse = isHighlighted ? (0.14f + 0.06f * std::sin(_animTime * 6.0f)) : 0.0f;
+                float baseAmb = (isEntity ? 0.58f : 0.38f) + pulse;
                 float baseDif = isEntity ? 0.52f : 0.65f;
                 C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb,
                               baseAmb + 0.25f * sub.ambientColor.x,
@@ -734,8 +845,6 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
     size_t visRooms = 0;
     size_t visEnts  = 0;
 
-    // Pass 0: Opaque room geometry + opaque NPCs/doors/placeables
-    // Pass 1: Transparent glass/grates + additive window sunbeams
     for (int pass = 0; pass < 2; ++pass) {
         if (pass == 0) {
             C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
@@ -754,7 +863,7 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             C3D_Mtx modelMtx;
             Mtx_Identity(&modelMtx);
             Mtx_Translate(&modelMtx, inst.worldOffset.x, inst.worldOffset.y, inst.worldOffset.z, true);
-            drawMeshPass(inst, modelMtx, pass, /*isEntity=*/false);
+            drawMeshPass(inst, modelMtx, pass, /*isEntity=*/false, /*isHighlighted=*/false);
         }
 
         // 2. Oriented 3D Entities (NPCs, animated blast doors, lockers, consoles, corpses)
@@ -768,10 +877,8 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             float posZ = ent.info.position.z;
             float yaw  = ent.info.yawRad;
             if (ent.info.kind == EntityKind::Door) {
-                // Smooth bulkhead retraction upward when door opens
                 posZ += ent.openAnim * 2.65f;
             } else if (ent.info.kind == EntityKind::Creature) {
-                // Subtle idle breathing bob + smooth conversational head/body yaw
                 posZ += 0.008f * std::sin(_animTime * 2.3f + static_cast<float>(eIdx) * 1.7f);
                 yaw = ent.currentYaw + 0.025f * std::sin(_animTime * 1.2f + static_cast<float>(eIdx));
             }
@@ -780,8 +887,45 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
             Mtx_Identity(&modelMtx);
             Mtx_Translate(&modelMtx, ent.info.position.x, ent.info.position.y, posZ, true);
             Mtx_RotateZ(&modelMtx, yaw, true);
-            drawMeshPass(mit->second, modelMtx, pass, /*isEntity=*/true);
+            drawMeshPass(mit->second, modelMtx, pass, /*isEntity=*/true,
+                         /*isHighlighted=*/(static_cast<int>(eIdx) == highlightedEntityIdx));
         }
+    }
+
+    // Draw glowing 3D KotOR target selection ring under the currently targeted NPC / Door / Container
+    if (highlightedEntityIdx >= 0 &&
+        static_cast<size_t>(highlightedEntityIdx) < _entities.size() &&
+        _ringVbo && _ringIbo && _ringIndexCount > 0) {
+        const auto& targetEnt = _entities[static_cast<size_t>(highlightedEntityIdx)];
+        C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_COLOR);
+        C3D_AlphaTest(false, GPU_GREATER, 0);
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ONE, GPU_ONE, GPU_ONE);
+
+        C3D_Mtx ringMtx;
+        Mtx_Identity(&ringMtx);
+        Mtx_Translate(&ringMtx, targetEnt.info.position.x, targetEnt.info.position.y, targetEnt.info.position.z + 0.04f, true);
+        Mtx_RotateZ(&ringMtx, _animTime * 1.4f, true);
+        float scale = (targetEnt.info.kind == EntityKind::Door) ? 1.55f : 1.0f;
+        Mtx_Scale(&ringMtx, scale, scale, 1.0f);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, _uLocModel, &ringMtx);
+
+        C3D_BufInfo* bufInfo = C3D_GetBufInfo();
+        BufInfo_Init(bufInfo);
+        BufInfo_Add(bufInfo, _ringVbo, sizeof(OdysseyVertex), 4, 0x3210);
+
+        C3D_TexBind(0, &_whiteTex.tex);
+        C3D_TexEnvInit(C3D_GetTexEnv(1));
+
+        float glow = 0.65f + 0.25f * std::sin(_animTime * 5.0f);
+        if (targetEnt.info.flags & EntityFlags::Hostile) {
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.95f * glow, 0.22f * glow, 0.18f * glow, 1.0f);
+        } else if (targetEnt.info.kind == EntityKind::Door) {
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.95f * glow, 0.75f * glow, 0.20f * glow, 1.0f);
+        } else {
+            C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatAmb, 0.18f * glow, 0.85f * glow, 0.98f * glow, 1.0f);
+        }
+        C3D_FVUnifSet(GPU_VERTEX_SHADER, _uLocMatDif, 0.0f, 0.0f, 0.0f, 0.0f);
+        C3D_DrawElements(GPU_TRIANGLES, static_cast<int>(_ringIndexCount), C3D_UNSIGNED_SHORT, _ringIbo);
     }
 
     C3D_DepthTest(true, GPU_GEQUAL, GPU_WRITE_ALL);
@@ -791,17 +935,15 @@ void OdysseyRenderer3DS::renderEye(C3D_RenderTarget* target, const CameraState& 
     _stats.visibleEntities = visEnts;
 }
 
-void OdysseyRenderer3DS::renderFrame(const CameraState& cam, float stereoSlider) {
+void OdysseyRenderer3DS::drawTop3D(const CameraState& cam, float stereoSlider, int highlightedEntityIdx) {
     _stats.drawCalls = 0;
     _stats.trianglesDrawn = 0;
 
     const float iod = stereoSlider * 0.10f;
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    renderEye(_targetLeft, cam, -iod);
+    renderEye(_targetLeft, cam, -iod, highlightedEntityIdx);
     if (iod > 0.001f) {
-        renderEye(_targetRight, cam, +iod);
+        renderEye(_targetRight, cam, +iod, highlightedEntityIdx);
     }
-    C3D_FrameEnd(0);
 }
 
 } // namespace odyssey::n3ds

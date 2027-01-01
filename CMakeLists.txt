@@ -42,6 +42,7 @@ if(NINTENDO_3DS)
     add_executable(kotor3ds
         src/3ds/main_3ds.cpp
         src/3ds/renderer_3ds.cpp
+        src/3ds/hud_3ds.cpp
     )
 
     target_compile_options(kotor3ds PRIVATE

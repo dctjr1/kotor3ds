@@ -1,3 +1,4 @@
+#include "hud_3ds.h"
 #include "renderer_3ds.h"
 
 #include <3ds.h>
@@ -6,7 +7,6 @@
 #include <cmath>
 #include <cstdio>
 #include <dirent.h>
-#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <vector>
@@ -16,31 +16,17 @@ using namespace odyssey::n3ds;
 
 namespace {
 
-struct SceneEntry {
-    std::string modKey; // lowercase folder name, e.g. "end_m01aa"
-    std::string label;
-    std::string path;
-};
-
-struct ActiveConversation {
-    bool active {false};
-    int entityIdx {-1};
-    std::string speakerName;
-    const CookedDialogue* dlg {nullptr};
-    int32_t currentEntryIdx {-1};
-    size_t selectedChoice {0};
-
-    struct ChoiceOption {
-        std::string label;
-        int32_t replyIdx {-1};
-        int32_t nextEntryIdx {-1}; // -1 = ends dialogue
-    };
-    std::vector<ChoiceOption> choices;
-};
-
 std::vector<SceneEntry> discoverCookedScenes() {
     std::vector<SceneEntry> list;
     struct stat st {};
+
+    auto prettyModuleLabel = [](const std::string& raw, const char* tag) -> std::string {
+        std::string low = toLowerAscii(raw);
+        if (low == "end_m01aa") return std::string(tag) + " Endar Spire: Command";
+        if (low == "end_m01ab") return std::string(tag) + " Endar Spire: Starboard";
+        if (low == "tar_m02aa") return std::string(tag) + " Taris: Upper City South";
+        return std::string(tag) + " " + raw;
+    };
 
     auto scanCookedRoot = [&](const char* rootPath, const char* tag) {
         DIR* d = opendir(rootPath);
@@ -54,12 +40,12 @@ std::vector<SceneEntry> discoverCookedScenes() {
             bool isDir = (subDir != nullptr) || (stat(subPath.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
             if (subDir) closedir(subDir);
             if (isDir) {
-                found.push_back({toLowerAscii(rawName), std::string(tag) + " " + rawName, subPath});
+                found.push_back({toLowerAscii(rawName), prettyModuleLabel(rawName, tag), subPath});
             }
         }
         closedir(d);
         std::sort(found.begin(), found.end(), [](const SceneEntry& a, const SceneEntry& b) {
-            return a.label < b.label;
+            return a.modKey < b.modKey;
         });
         for (auto& e : found) list.push_back(std::move(e));
     };
@@ -70,39 +56,24 @@ std::vector<SceneEntry> discoverCookedScenes() {
     DIR* demoDir = opendir("romfs:/demo");
     if (demoDir) {
         closedir(demoDir);
-        list.push_back({"demo", "[Demo] Republic Cruiser Corridor", "romfs:/demo"});
+        list.push_back({"demo", "[Demo] Republic Cruiser", "romfs:/demo"});
     }
     return list;
 }
 
-// Word-wraps text cleanly to maxCols characters per line
-std::vector<std::string> wrapTextLines(const std::string& text, size_t maxCols, size_t maxLines) {
-    std::vector<std::string> lines;
-    std::istringstream iss(text);
-    std::string word;
-    std::string cur;
-
-    while (iss >> word) {
-        // Strip verbose PC tutorial mouse instructions like "[Left-click ...]" if present
-        if (!word.empty() && word.front() == '[' &&
-            (word.find("Left-click") != std::string::npos || word.find("left-click") != std::string::npos)) {
-            while (word.back() != ']' && (iss >> word)) {}
-            continue;
-        }
-        if (cur.empty()) {
-            cur = word.substr(0, maxCols);
-        } else if (cur.size() + 1 + word.size() <= maxCols) {
-            cur += " " + word;
-        } else {
-            lines.push_back(cur);
-            if (lines.size() >= maxLines) return lines;
-            cur = word.substr(0, maxCols);
-        }
+// Radial deadzone with smooth quadratic ramp to eliminate physical N3DS Circle Pad / C-Stick drift
+Vec2 applyRadialDeadzone(int rawDx, int rawDy, float tareX, float tareY, float deadzone, float maxRadius) {
+    float dx = static_cast<float>(rawDx) - tareX;
+    float dy = static_cast<float>(rawDy) - tareY;
+    float mag = std::sqrt(dx * dx + dy * dy);
+    if (mag <= deadzone) {
+        return {0.0f, 0.0f};
     }
-    if (!cur.empty() && lines.size() < maxLines) {
-        lines.push_back(cur);
-    }
-    return lines;
+    float norm = std::min(1.0f, (mag - deadzone) / std::max(1.0f, maxRadius - deadzone));
+    // Smooth curve: gentle precision near center, full speed at outer rim
+    float curved = norm * (0.35f + 0.65f * norm);
+    float scale = curved / mag;
+    return {dx * scale, dy * scale};
 }
 
 void buildDialogueChoices(ActiveConversation& conv) {
@@ -140,122 +111,6 @@ void buildDialogueChoices(ActiveConversation& conv) {
     }
 }
 
-void drawDialogueBottomScreen(PrintConsole* con, const ActiveConversation& conv) {
-    consoleSelect(con);
-    std::printf("\x1b[1;1H\x1b[44;37;1m KOTOR DIALOGUE  %-21.21s \x1b[0m", conv.speakerName.c_str());
-
-    std::string speech;
-    if (conv.dlg && conv.currentEntryIdx >= 0 &&
-        static_cast<size_t>(conv.currentEntryIdx) < conv.dlg->entries.size()) {
-        speech = conv.dlg->entries[static_cast<size_t>(conv.currentEntryIdx)].text;
-    }
-
-    auto speechLines = wrapTextLines(speech, 38, 8);
-    std::printf("\x1b[2;1H \x1b[33m--------------------------------------\x1b[0m");
-    for (size_t i = 0; i < 8; ++i) {
-        std::printf("\x1b[%zu;1H %-38.38s ", 3 + i, (i < speechLines.size()) ? speechLines[i].c_str() : "");
-    }
-    std::printf("\x1b[11;1H \x1b[33m--- RESPONSES (Tap or DPad + A) ------\x1b[0m");
-
-    const size_t maxShown = std::min<size_t>(5, conv.choices.size());
-    for (size_t c = 0; c < 5; ++c) {
-        size_t r0 = 12 + c * 3;
-        std::printf("\x1b[%zu;1H                                        ", r0);
-        std::printf("\x1b[%zu;1H                                        ", r0 + 1);
-        std::printf("\x1b[%zu;1H                                        ", r0 + 2);
-        if (c < maxShown) {
-            bool sel = (c == conv.selectedChoice);
-            std::string prefix = std::to_string(c + 1) + ". ";
-            auto cLines = wrapTextLines(prefix + conv.choices[c].label, 36, 2);
-            const char* style = sel ? "\x1b[46;30;1m" : "\x1b[36m";
-            std::printf("\x1b[%zu;1H %s%s%-36.36s\x1b[0m ",
-                        r0, style, sel ? ">" : " ", cLines.empty() ? "" : cLines[0].c_str());
-            if (cLines.size() > 1) {
-                std::printf("\x1b[%zu;1H %s   %-34.34s\x1b[0m ",
-                            r0 + 1, style, cLines[1].c_str());
-            }
-        }
-    }
-
-    std::printf("\x1b[27;1H                                        ");
-    std::printf("\x1b[28;1H \x1b[42;30m [ (A) SELECT ] \x1b[0m   \x1b[41;37m [ (B) END TALK ] \x1b[0m ");
-    std::printf("\x1b[29;1H \x1b[90mTap any response line directly on 3DS \x1b[0m");
-}
-
-void drawBottomTouchHud(PrintConsole* con,
-                        const OdysseyRenderer3DS& renderer,
-                        const CameraState& cam,
-                        bool walkMode,
-                        int nearbyEntIdx,
-                        const std::vector<SceneEntry>& scenes,
-                        size_t activeIdx,
-                        bool isNew3DS,
-                        const std::string& statusMsg) {
-    consoleSelect(con);
-    std::printf("\x1b[1;1H\x1b[44;37;1m KOTOR N3DS ODYSSEY ENGINE v0.3 (M3)   \x1b[0m");
-    std::printf("\x1b[2;1H CPU: %-18s 3D: %-8s  ",
-                isNew3DS ? "N3DS 804MHz L2 ON" : "O3DS 268MHzCompat",
-                osGet3DSliderState() > 0.01f ? "STEREO" : "2D");
-
-    const auto& st = renderer.stats();
-    std::printf("\x1b[3;1H Rooms:%2zu/%-2zu NPC/Props:%2zu/%-2zu Rm:%-7.7s",
-                st.visibleRooms, st.loadedRooms,
-                st.visibleEntities, st.loadedEntities,
-                renderer.activeRoomName().c_str());
-    std::printf("\x1b[4;1H VRAM :%5.0f/6144KB (+%4.0fKB RAM) %3zutx",
-                st.vramBytesUsed / 1024.0, st.fcramTexBytesUsed / 1024.0, st.loadedTextures);
-    std::printf("\x1b[5;1H Draws:%-4zu Tris:%-6zu (%5.1f,%5.1f)  ",
-                st.drawCalls, st.trianglesDrawn, cam.position.x, cam.position.y);
-
-    // Interactive Target Scanner Box (rows 7..9)
-    std::printf("\x1b[6;1H \x1b[33m--- TARGET SCANNER (Press A / Tap) ---\x1b[0m");
-    if (nearbyEntIdx >= 0 && static_cast<size_t>(nearbyEntIdx) < renderer.entities().size()) {
-        const auto& ent = renderer.entities()[static_cast<size_t>(nearbyEntIdx)];
-        const char* actionVerb = "EXAMINE";
-        if (ent.info.kind == EntityKind::Creature || !ent.info.conversation.empty()) {
-            actionVerb = "TALK TO";
-        } else if (ent.info.kind == EntityKind::Door) {
-            if (!ent.info.linkedToModule.empty()) {
-                actionVerb = "ENTER AREA";
-            } else {
-                actionVerb = ent.isOpen ? "CLOSE DOOR" : "OPEN DOOR";
-            }
-        } else if (ent.info.flags & EntityFlags::HasInventory) {
-            actionVerb = "SEARCH";
-        }
-        std::printf("\x1b[7;1H \x1b[32;1mTARGET: %-29.29s\x1b[0m ", ent.info.name.c_str());
-        std::printf("\x1b[8;1H \x1b[42;30;1m [ (A) %-10s %-18.18s ] \x1b[0m",
-                    actionVerb, ent.info.name.c_str());
-    } else {
-        std::printf("\x1b[7;1H \x1b[90mNo NPC, door, or locker in reach      \x1b[0m");
-        std::printf("\x1b[8;1H \x1b[90mWalk close to NPCs or blast doors     \x1b[0m");
-    }
-
-    std::printf("\x1b[10;1H \x1b[36m--- TOUCH / BUTTON CONTROLS ---\x1b[0m       ");
-    std::printf("\x1b[11;1H \x1b[47;30m [ < PREV SCENE ] \x1b[0m  \x1b[47;30m [ NEXT SCENE > ] \x1b[0m");
-    std::printf("\x1b[13;1H \x1b[42;30m [ LIGHTMAPS:%-3s] \x1b[0m  \x1b[46;30m [ VIS CULL :%-3s] \x1b[0m",
-                renderer.lightmapsEnabled() ? "ON" : "OFF",
-                renderer.visCullingEnabled() ? "ON" : "OFF");
-    std::printf("\x1b[15;1H \x1b[45;37m [ MODE: %-6s ] \x1b[0m  \x1b[43;30m [ RESET SPAWN  ] \x1b[0m",
-                (walkMode && renderer.hasWalkmesh()) ? "WALK" : "NOCLIP");
-
-    std::printf("\x1b[17;1H \x1b[33m--- MODULES (%zu) [Tap to Load] ---\x1b[0m    ", scenes.size());
-    for (size_t i = 0; i < 6; ++i) {
-        std::printf("\x1b[%zu;1H                                        ", 18 + i);
-        if (i < scenes.size()) {
-            std::printf("\x1b[%zu;1H %s %-35.35s",
-                        18 + i,
-                        (i == activeIdx) ? "\x1b[32;1m>\x1b[0m" : " ",
-                        scenes[i].label.c_str());
-        }
-    }
-
-    std::printf("\x1b[25;1H \x1b[90mCPad:Move CStick/LR:Look A:Act ZR:Run \x1b[0m");
-    std::printf("\x1b[26;1H                                        ");
-    std::printf("\x1b[28;1H %-38.38s ", statusMsg.c_str());
-    std::printf("\x1b[29;1H \x1b[31mPress HOME or START to exit           \x1b[0m");
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -266,27 +121,23 @@ int main(int argc, char** argv) {
     APT_CheckNew3DS(&isNew3DS);
     if (isNew3DS) {
         osSetSpeedupEnable(true);
-        APT_SetAppCpuTimeLimit(30);
     }
 
     gfxInitDefault();
     gfxSet3D(true);
 
-    PrintConsole bottomCon;
-    consoleInit(GFX_BOTTOM, &bottomCon);
-
     bool hasRomfs = R_SUCCEEDED(romfsInit());
 
     OdysseyRenderer3DS renderer;
     if (!renderer.init()) {
-        std::printf("FATAL: Failed initializing citro3d PICA200!\n");
-        while (aptMainLoop()) {
-            hidScanInput();
-            if (hidKeysDown() & KEY_START) break;
-            gfxFlushBuffers();
-            gfxSwapBuffers();
-            gspWaitForVBlank();
-        }
+        if (hasRomfs) romfsExit();
+        gfxExit();
+        return 1;
+    }
+
+    KotorHud3DS hud;
+    if (!hud.init()) {
+        renderer.shutdown();
         if (hasRomfs) romfsExit();
         gfxExit();
         return 1;
@@ -296,9 +147,13 @@ int main(int argc, char** argv) {
     size_t activeScene = 0;
     CameraState cam;
     bool walkMode = true;
-    std::string statusMsg = "Ready.";
+    std::string statusMsg = "Endar Spire ready.";
     ActiveConversation conv;
-    bool prevInDialogue = false;
+
+    // Auto-tare resting center for Circle Pad & C-Stick strain gauge on first 8 idle frames
+    int tareSamples = 0;
+    float cpadTareX = 0.0f, cpadTareY = 0.0f;
+    float cstickTareX = 0.0f, cstickTareY = 0.0f;
 
     auto endConversation = [&]() {
         if (conv.active && conv.entityIdx >= 0 &&
@@ -307,20 +162,19 @@ int main(int argc, char** argv) {
             npc.targetYaw = npc.info.yawRad;
         }
         conv = ActiveConversation{};
-        consoleClear();
     };
 
     auto resetToSpawn = [&]() {
         endConversation();
         cam.position = renderer.suggestedSpawnEyePosition();
         cam.yawRad = renderer.suggestedSpawnYawRad();
-        cam.pitchRad = -0.03f;
+        cam.pitchRad = -0.04f;
     };
 
     auto loadActiveScene = [&](size_t idx, const std::string& destTag = "") {
         endConversation();
         if (scenes.empty()) {
-            statusMsg = "No scenes in sdmc:/ or romfs:/demo";
+            statusMsg = "No cooked modules found.";
             return;
         }
         activeScene = idx % scenes.size();
@@ -332,15 +186,16 @@ int main(int argc, char** argv) {
             if (!destTag.empty() && renderer.findSpawnForTag(destTag, tagEye, tagYaw, tagRoom)) {
                 cam.position = tagEye;
                 cam.yawRad = tagYaw;
-                cam.pitchRad = -0.03f;
+                cam.pitchRad = -0.04f;
                 renderer.setActiveRoomIndex(tagRoom);
             } else {
                 resetToSpawn();
             }
             walkMode = renderer.hasWalkmesh();
-            statusMsg = "Loaded: " + scenes[activeScene].label;
+            statusMsg = scenes[activeScene].label;
+            hud.addLogEntry("Entered " + scenes[activeScene].label);
         } else {
-            statusMsg = "Err: " + err;
+            statusMsg = "Load error: " + err;
         }
     };
 
@@ -361,7 +216,7 @@ int main(int argc, char** argv) {
                 }
             }
             ent.isOpen = !ent.isOpen;
-            statusMsg = "Door open (next: " + targetMod + ")";
+            statusMsg = "Exit -> " + targetMod;
             return;
         }
 
@@ -382,29 +237,36 @@ int main(int argc, char** argv) {
                     conv.dlg = dlg;
                     conv.currentEntryIdx = startEntry;
                     buildDialogueChoices(conv);
-                    consoleClear();
+                    hud.addLogEntry("Spoke with " + ent.info.name);
                     return;
                 }
             }
         }
 
-        // 3. Regular / Locked Blast Door
+        // 3. Blast Door
         if (ent.info.kind == EntityKind::Door) {
             ent.isOpen = !ent.isOpen;
             if (ent.isOpen && (ent.info.flags & EntityFlags::Locked)) {
-                statusMsg = "Security override: " + ent.info.name + " opened";
+                statusMsg = "Security override: " + ent.info.name;
+                hud.addLogEntry("Overrode locked " + ent.info.name);
             } else {
                 statusMsg = ent.info.name + (ent.isOpen ? " opened." : " closed.");
             }
             return;
         }
 
-        // 4. Placeable container / prop / NPC bark fallback
+        // 4. Container / Prop
         if (ent.info.flags & EntityFlags::HasInventory) {
-            ent.isOpen = true;
-            statusMsg = "Searched " + ent.info.name + " (supplies logged)";
+            if (!ent.isOpen) {
+                ent.isOpen = true;
+                hud.addLootItem("Field Supplies (" + ent.info.name + ")");
+                hud.addLogEntry("Looted " + ent.info.name);
+                statusMsg = "Looted " + ent.info.name + "!";
+            } else {
+                statusMsg = ent.info.name + " is empty.";
+            }
         } else {
-            statusMsg = "Inspected: " + ent.info.name;
+            statusMsg = "Examined " + ent.info.name;
         }
     };
 
@@ -414,7 +276,7 @@ int main(int argc, char** argv) {
         }
         int32_t nextEn = conv.choices[choiceIdx].nextEntryIdx;
         if (nextEn < 0) {
-            statusMsg = "Ended talk with " + conv.speakerName;
+            statusMsg = "Finished speaking with " + conv.speakerName;
             endConversation();
             return;
         }
@@ -430,11 +292,16 @@ int main(int argc, char** argv) {
     loadActiveScene(0);
 
     u64 prevTick = svcGetSystemTick();
+    float smoothFps = 60.0f;
 
     while (aptMainLoop()) {
         u64 nowTick = svcGetSystemTick();
         float dt = static_cast<float>(nowTick - prevTick) / static_cast<float>(SYSCLOCK_ARM11);
         prevTick = nowTick;
+        if (dt > 0.001f) {
+            float instFps = std::min(60.0f, 1.0f / dt);
+            smoothFps = smoothFps * 0.90f + instFps * 0.10f;
+        }
         if (dt > 0.1f) dt = 0.1f;
 
         hidScanInput();
@@ -445,10 +312,71 @@ int main(int argc, char** argv) {
             break;
         }
 
+        circlePosition rawCpad{}, rawCstick{};
+        hidCircleRead(&rawCpad);
+        irrstCstickRead(&rawCstick);
+
+        // Initial resting zero-tare calibration (or manual re-tare via SELECT)
+        if (kDown & KEY_SELECT) {
+            tareSamples = 0;
+            cpadTareX = cpadTareY = cstickTareX = cstickTareY = 0.0f;
+            statusMsg = "Recalibrated stick center.";
+        }
+        if (tareSamples < 8) {
+            if (std::abs(rawCpad.dx) < 42 && std::abs(rawCpad.dy) < 42 &&
+                std::abs(rawCstick.dx) < 46 && std::abs(rawCstick.dy) < 46) {
+                float alpha = 1.0f / static_cast<float>(tareSamples + 1);
+                cpadTareX   = cpadTareX   * (1.0f - alpha) + rawCpad.dx   * alpha;
+                cpadTareY   = cpadTareY   * (1.0f - alpha) + rawCpad.dy   * alpha;
+                cstickTareX = cstickTareX * (1.0f - alpha) + rawCstick.dx * alpha;
+                cstickTareY = cstickTareY * (1.0f - alpha) + rawCstick.dy * alpha;
+            }
+            ++tareSamples;
+        }
+
         renderer.update(dt);
+        int nearbyEnt = conv.active ? conv.entityIdx : renderer.findNearestInteractiveEntity(cam, 3.6f);
+
+        if (kDown & KEY_TOUCH) {
+            touchPosition tp{};
+            hidTouchRead(&tp);
+            HudTouchAction act = hud.handleTouch(tp.px, tp.py, conv, nearbyEnt, scenes.size());
+            switch (act.type) {
+            case HudTouchActionType::InteractTarget:
+                triggerInteraction(nearbyEnt);
+                break;
+            case HudTouchActionType::ToggleWalkMode:
+                walkMode = !walkMode;
+                break;
+            case HudTouchActionType::UseMedpac:
+                statusMsg = "Applied Medpac (+Vitality).";
+                hud.addLogEntry("Used Medpac.");
+                break;
+            case HudTouchActionType::ResetSpawn:
+                resetToSpawn();
+                break;
+            case HudTouchActionType::ToggleLightmaps:
+                renderer.setLightmapsEnabled(!renderer.lightmapsEnabled());
+                break;
+            case HudTouchActionType::ToggleVisCull:
+                renderer.setVisCullingEnabled(!renderer.visCullingEnabled());
+                break;
+            case HudTouchActionType::LoadModule:
+                loadActiveScene(act.index);
+                break;
+            case HudTouchActionType::SelectDialogueChoice:
+                conv.selectedChoice = act.index;
+                selectDialogueOption(act.index);
+                break;
+            case HudTouchActionType::EndDialogue:
+                endConversation();
+                break;
+            case HudTouchActionType::None:
+                break;
+            }
+        }
 
         if (conv.active) {
-            // --- Interactive KotOR Dialogue Controls ---
             if (kDown & KEY_B) {
                 endConversation();
             } else if (kDown & KEY_DUP) {
@@ -461,27 +389,8 @@ int main(int argc, char** argv) {
                 }
             } else if (kDown & KEY_A) {
                 selectDialogueOption(conv.selectedChoice);
-            } else if (kDown & KEY_TOUCH) {
-                touchPosition tp{};
-                hidTouchRead(&tp);
-                int row = tp.py / 8 + 1;
-                int col = tp.px / 8 + 1;
-                if (row >= 12 && row < 27) {
-                    size_t tapped = static_cast<size_t>((row - 12) / 3);
-                    if (tapped < conv.choices.size()) {
-                        conv.selectedChoice = tapped;
-                        selectDialogueOption(tapped);
-                    }
-                } else if (row == 28) {
-                    if (col <= 19) {
-                        selectDialogueOption(conv.selectedChoice);
-                    } else {
-                        endConversation();
-                    }
-                }
             }
 
-            // Gently frame camera toward speaking NPC while in dialogue
             if (conv.active && conv.entityIdx >= 0 &&
                 static_cast<size_t>(conv.entityIdx) < renderer.entities().size()) {
                 const auto& npc = renderer.entities()[static_cast<size_t>(conv.entityIdx)];
@@ -494,94 +403,45 @@ int main(int argc, char** argv) {
                 cam.yawRad += diff * std::min(1.0f, 4.5f * dt);
             }
         } else {
-            // --- 3D Exploration & Interaction Controls ---
-            int nearbyEnt = renderer.findNearestInteractiveEntity(cam, 3.8f);
-
-            if (kDown & KEY_A) {
-                if (nearbyEnt >= 0) {
-                    triggerInteraction(nearbyEnt);
-                }
+            if ((kDown & KEY_A) && nearbyEnt >= 0) {
+                triggerInteraction(nearbyEnt);
             }
             if ((kDown & KEY_DRIGHT) && !scenes.empty()) {
-                loadActiveScene((activeScene + 1) % scenes.size());
+                int nextTab = (static_cast<int>(hud.activeTab()) + 1) % 4;
+                hud.setActiveTab(static_cast<HudTab>(nextTab));
             }
             if ((kDown & KEY_DLEFT) && !scenes.empty()) {
-                loadActiveScene((activeScene + scenes.size() - 1) % scenes.size());
-            }
-            if (kDown & KEY_DUP) {
-                renderer.setLightmapsEnabled(!renderer.lightmapsEnabled());
+                int prevTab = (static_cast<int>(hud.activeTab()) + 3) % 4;
+                hud.setActiveTab(static_cast<HudTab>(prevTab));
             }
             if (kDown & KEY_DDOWN) {
                 resetToSpawn();
             }
-            if (kDown & (KEY_SELECT | KEY_ZL)) {
+            if (kDown & KEY_ZL) {
                 walkMode = !walkMode;
             }
 
-            if (kDown & KEY_TOUCH) {
-                touchPosition tp{};
-                hidTouchRead(&tp);
-                int row = tp.py / 8 + 1;
-                int col = tp.px / 8 + 1;
-                if (row >= 7 && row <= 9 && nearbyEnt >= 0) {
-                    triggerInteraction(nearbyEnt);
-                } else if (row == 11) {
-                    if (col <= 20 && !scenes.empty()) {
-                        loadActiveScene((activeScene + scenes.size() - 1) % scenes.size());
-                    } else if (col > 20 && !scenes.empty()) {
-                        loadActiveScene((activeScene + 1) % scenes.size());
-                    }
-                } else if (row == 13) {
-                    if (col <= 20) {
-                        renderer.setLightmapsEnabled(!renderer.lightmapsEnabled());
-                    } else {
-                        renderer.setVisCullingEnabled(!renderer.visCullingEnabled());
-                    }
-                } else if (row == 15) {
-                    if (col <= 20) {
-                        walkMode = !walkMode;
-                    } else {
-                        resetToSpawn();
-                    }
-                } else if (row >= 18 && row < 24) {
-                    size_t tapped = static_cast<size_t>(row - 18);
-                    if (tapped < scenes.size()) {
-                        loadActiveScene(tapped);
-                    }
-                }
-            }
+            // Calibrated radial deadzones: 30 counts (~20%) on Circle Pad, 35 counts (~23%) on C-Stick
+            Vec2 moveStick = applyRadialDeadzone(rawCpad.dx, rawCpad.dy, cpadTareX, cpadTareY, 30.0f, 148.0f);
+            Vec2 lookStick = applyRadialDeadzone(rawCstick.dx, rawCstick.dy, cstickTareX, cstickTareY, 35.0f, 146.0f);
 
-            circlePosition cpad{}, cstick{};
-            hidCircleRead(&cpad);
-            irrstCstickRead(&cstick);
+            float lookYawDelta   = -lookStick.x * 2.3f * dt;
+            float lookPitchDelta =  lookStick.y * 1.7f * dt;
 
-            float lookYawDelta = 0.0f;
-            float lookPitchDelta = 0.0f;
-            if (std::abs(cstick.dx) > 14) lookYawDelta   -= (cstick.dx / 154.0f) * 2.2f * dt;
-            if (std::abs(cstick.dy) > 14) lookPitchDelta += (cstick.dy / 154.0f) * 1.8f * dt;
-
-            // L/R shoulders provide crisp horizontal camera turn alongside C-Stick; X/Y adjust pitch
             if (walkMode) {
-                if (kHeld & KEY_L) lookYawDelta += 1.9f * dt;
-                if (kHeld & KEY_R) lookYawDelta -= 1.9f * dt;
+                if (kHeld & KEY_L) lookYawDelta += 1.95f * dt;
+                if (kHeld & KEY_R) lookYawDelta -= 1.95f * dt;
             }
             if (kHeld & KEY_X) lookPitchDelta += 1.3f * dt;
             if (kHeld & KEY_Y) lookPitchDelta -= 1.3f * dt;
 
             cam.yawRad += lookYawDelta;
-            cam.pitchRad = std::max(-1.35f, std::min(1.35f, cam.pitchRad + lookPitchDelta));
+            cam.pitchRad = std::max(-1.32f, std::min(1.32f, cam.pitchRad + lookPitchDelta));
 
-            const float speed = (kHeld & KEY_ZR) ? 10.5f : 4.8f;
+            const float speed = (kHeld & KEY_ZR) ? 10.2f : 4.8f;
             Vec3 forwardXY {std::cos(cam.yawRad), std::sin(cam.yawRad), 0.0f};
             Vec3 rightXY   {std::sin(cam.yawRad), -std::cos(cam.yawRad), 0.0f};
-
-            Vec3 moveDelta {0.0f, 0.0f, 0.0f};
-            if (std::abs(cpad.dy) > 16) {
-                moveDelta = moveDelta + forwardXY * ((cpad.dy / 154.0f) * speed * dt);
-            }
-            if (std::abs(cpad.dx) > 16) {
-                moveDelta = moveDelta + rightXY * ((cpad.dx / 154.0f) * speed * dt);
-            }
+            Vec3 moveDelta = forwardXY * (moveStick.y * speed * dt) + rightXY * (moveStick.x * speed * dt);
 
             if (walkMode && renderer.hasWalkmesh()) {
                 const auto& wm = renderer.walkmesh();
@@ -614,22 +474,19 @@ int main(int argc, char** argv) {
                 if (kHeld & KEY_L) cam.position.z -= 3.5f * dt;
                 renderer.setActiveRoomIndex(-1);
             }
+
+            nearbyEnt = renderer.findNearestInteractiveEntity(cam, 3.6f);
         }
 
-        if (conv.active != prevInDialogue) {
-            consoleClear();
-            prevInDialogue = conv.active;
-        }
-        if (conv.active) {
-            drawDialogueBottomScreen(&bottomCon, conv);
-        } else {
-            int nearbyEnt = renderer.findNearestInteractiveEntity(cam, 3.8f);
-            drawBottomTouchHud(&bottomCon, renderer, cam, walkMode, nearbyEnt, scenes, activeScene, isNew3DS, statusMsg);
-        }
-
-        renderer.renderFrame(cam, osGet3DSliderState());
+        // Single unified GPU frame: Stereoscopic 3D Top Screen (citro3d) + Holo-UI Bottom Screen (citro2d)
+        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+        renderer.drawTop3D(cam, osGet3DSliderState(), nearbyEnt);
+        hud.drawBottom2D(renderer, cam, walkMode, nearbyEnt, conv, scenes, activeScene, smoothFps, statusMsg);
+        C3D_FrameEnd(0);
     }
 
+    // Clean, non-blocking shutdown order (never calls C3D_FrameSync after APT closes GSP!)
+    hud.shutdown();
     renderer.shutdown();
     if (hasRomfs) romfsExit();
     gfxExit();

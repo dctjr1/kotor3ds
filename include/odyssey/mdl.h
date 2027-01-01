@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace odyssey {
@@ -49,13 +50,27 @@ struct ParsedModel {
     std::vector<ParsedSubmesh> submeshes;
 };
 
+struct MdlAnimPose {
+    std::unordered_map<std::string, Vec3> posOverrides;
+    std::unordered_map<std::string, Quat> rotOverrides;
+
+    bool empty() const { return posOverrides.empty() && rotOverrides.empty(); }
+};
+
 // Parses binary KotOR 1 & KotOR 2 (TSL) PC/Xbox .mdl + .mdx pairs
 class MdlMdxReader {
 public:
     static bool load(const std::vector<uint8_t>& mdlBytes,
                      const std::vector<uint8_t>& mdxBytes,
                      ParsedModel& outModel,
-                     std::string* err = nullptr);
+                     std::string* err = nullptr,
+                     const MdlAnimPose* animPose = nullptr);
+
+    // Extracts initial keyframe bone pose for a named animation (e.g. "pause1") from a model or supermodel
+    static bool extractAnimationPose(const std::vector<uint8_t>& mdlBytes,
+                                     const std::string& animName,
+                                     MdlAnimPose& outPose,
+                                     std::string* outSuperModel = nullptr);
 
     // Welds an NPC/player head model onto body's 'headhook' transform and applies optional texture overrides
     static void weldHeadAndOverrideTextures(ParsedModel& body,

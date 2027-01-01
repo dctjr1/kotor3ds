@@ -199,6 +199,21 @@ struct Mat4 {
         }
         return out;
     }
+
+    // Exact inverse of a rigid (rotation + translation) 4x4 column-major matrix
+    Mat4 inverseRigid() const {
+        Mat4 inv = identity();
+        // Transpose upper-left 3x3 rotation
+        inv.m[0]  = m[0]; inv.m[1]  = m[4]; inv.m[2]  = m[8];
+        inv.m[4]  = m[1]; inv.m[5]  = m[5]; inv.m[6]  = m[9];
+        inv.m[8]  = m[2]; inv.m[9]  = m[6]; inv.m[10] = m[10];
+        // Translation = -R^T * t
+        const float tx = m[12], ty = m[13], tz = m[14];
+        inv.m[12] = -(inv.m[0] * tx + inv.m[4] * ty + inv.m[8]  * tz);
+        inv.m[13] = -(inv.m[1] * tx + inv.m[5] * ty + inv.m[9]  * tz);
+        inv.m[14] = -(inv.m[2] * tx + inv.m[6] * ty + inv.m[10] * tz);
+        return inv;
+    }
 };
 
 std::string toLowerAscii(std::string s);

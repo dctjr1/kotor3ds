@@ -588,7 +588,16 @@ void testTwoDaTlkAndEntities() {
     const CookedDialogue* foundDlg = reloaded.findDialogue("END_TRASK01");
     TEST_REQUIRE(foundDlg != nullptr);
     TEST_REQUIRE(foundDlg->resolveInitialEntry() == 1);
-    std::printf("[PASS] 2DA V2.b, TLK V3.0, headhook NPC welding, and K3DE entity/dialogue pipeline\n");
+
+    // Verify rigid-body bone bind-pose inversion (M * M^-1 == I)
+    Mat4 boneM = Mat4::fromTRS({0.42f, -0.18f, 1.13f}, {0.8660254f, 0.0f, 0.5f, 0.0f});
+    Mat4 prod  = boneM * boneM.inverseRigid();
+    Vec3 testPt = prod.transformPoint({1.5f, -2.2f, 0.7f});
+    TEST_REQUIRE(std::fabs(testPt.x - 1.5f) < 1e-4f &&
+                 std::fabs(testPt.y - (-2.2f)) < 1e-4f &&
+                 std::fabs(testPt.z - 0.7f) < 1e-4f);
+
+    std::printf("[PASS] 2DA V2.b, TLK V3.0, headhook NPC welding, rigid skinning inverse, and K3DE pipeline\n");
 }
 
 } // namespace
